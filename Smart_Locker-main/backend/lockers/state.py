@@ -29,19 +29,22 @@ def running_session(comp):
 
 
 def compartment_error(comp, now):
-    set_compartment(comp, "ERROR", now)
     session = running_session(comp)
     if session is None:
+        set_compartment(comp, "FREE", now)
         return
     if session.state == "CREATED" or session.state == "OPEN":
         session.state = "CANCELLED"
         session.closed_at = now
         session.save()
+        set_compartment(comp, "FREE", now)
     elif session.state == "RELEASING":
         session.state = "CLOSED"
         session.closed_at = now
         session.save()
-    # Phien OCCUPIED giu nguyen, quan ly xu ly bang mo thu cong
+        set_compartment(comp, "FREE", now)
+    else:
+        set_compartment(comp, "OCCUPIED", now)
 
 
 def run_time_checks(now):
@@ -58,29 +61,40 @@ def run_time_checks(now):
             session.state = "CANCELLED"
             session.closed_at = now
             session.save()
-            if comp.status == "OPEN":
+            if comp.status == "OPEN" or comp.status == "ERROR":
                 set_compartment(comp, "FREE", now)
 
-    # 2. Phien RELEASING qua han cho cua mo: ve OCCUPIED, ngan ve OCCUPIED
-    sessions = Session.objects.filter(
-        state="RELEASING", door_opened_at__isnull=True
-    ).select_related("compartment")
+    # 2. Phien RELEASING qua han (du door_opened_at da ghi hay chua): dong phien hoac dua ve OCCUPIED
+    sessions = Session.objects.filter(state="RELEASING").select_related("compartment")
     for session in sessions:
         comp = session.compartment
-        start = comp.last_unlock_at
-        if start is None:
-            start = session.created_at
+        start = session.door_opened_at or comp.last_unlock_at or session.created_at
         if start < wait_limit:
-            session.state = "OCCUPIED"
+            session.state = "CLOSED"
+            session.closed_at = now
             session.save()
-            if comp.status == "OPEN":
-                set_compartment(comp, "OCCUPIED", now)
+            set_compartment(comp, "FREE", now)
 
-    # 3. Ngan OPEN qua 10 phut: chuyen ERROR
-    open_limit = now - timedelta(seconds=settings.OPEN_MAX_SEC)
-    comps = Compartment.objects.filter(status="OPEN", status_changed_at__lt=open_limit)
-    for comp in comps:
-        compartment_error(comp, now)
+    # 3. Ngan dang ERROR hoac OPEN bi treo: tu dong phuc hoi theo phien thuc te
+    for comp in Compartment.objects.filter(status__in=["ERROR", "OPEN"]):
+        sess = running_session(comp)
+        if sess is None:
+            if comp.status == "ERROR" or (comp.status == "OPEN" and comp.status_changed_at < wait_limit):
+                set_compartment(comp, "FREE", now)
+        elif sess.state == "OCCUPIED":
+            set_compartment(comp, "OCCUPIED", now)
+        elif sess.state == "OPEN" and comp.status_changed_at < wait_limit:
+            if comp.has_item:
+                sess.state = "OCCUPIED"
+                if sess.occupied_at is None:
+                    sess.occupied_at = sess.created_at
+                sess.save()
+                set_compartment(comp, "OCCUPIED", now)
+            else:
+                sess.state = "CANCELLED"
+                sess.closed_at = now
+                sess.save()
+                set_compartment(comp, "FREE", now)
 
     # 4. Lenh PENDING qua han: EXPIRED
     command_limit = now - timedelta(seconds=settings.COMMAND_TTL_SEC)
@@ -182,6 +196,7 @@ def on_door_closed(comp, session, has_item, now):
         if session.state == "RELEASING":
             if has_item:
                 session.state = "OCCUPIED"
+                session.payment_status = "NONE"
                 session.save()
                 set_compartment(comp, "OCCUPIED", now)
             else:
@@ -196,15 +211,18 @@ def on_door_closed(comp, session, has_item, now):
 
     if comp.status == "ERROR":
         if session is not None and session.state == "RELEASING":
-            # Q5: doi phien nhu tren, ngan giu ERROR cho toi khi reset
             if has_item:
                 session.state = "OCCUPIED"
+                session.payment_status = "NONE"
+                session.save()
+                set_compartment(comp, "OCCUPIED", now)
             else:
                 session.state = "CLOSED"
                 session.closed_at = now
-            session.save()
+                session.save()
+                set_compartment(comp, "FREE", now)
+            return
         elif session is None and not has_item:
-            # Tu khoi phuc ve FREE khi cua da dong lai va ngan trong
             set_compartment(comp, "FREE", now)
             return
 
@@ -272,9 +290,12 @@ def on_command_done(command, rule, now):
 
 
 def reset_compartment(comp, now):
-    if comp.status != "ERROR":
-        return False
-    if running_session(comp) is not None:
-        return False
+    sess = running_session(comp)
+    if sess is not None:
+        sess.state = "CANCELLED" if sess.state in ("CREATED", "OPEN") else "CLOSED"
+        sess.closed_at = now
+        sess.save()
+    comp.has_item = False
+    comp.door_closed = True
     set_compartment(comp, "FREE", now)
     return True

@@ -15,6 +15,8 @@ from identity.models import CardUser
 from lockers import state
 from lockers.fee import compute_fee, duration_minutes
 from lockers.models import RUNNING_STATES, Compartment, Event, FeeRule, Session
+from payments.charges import new_pay_code
+from payments.models import Payment
 
 SESSION_STATES = ["CREATED", "OPEN", "OCCUPIED", "RELEASING", "CLOSED", "CANCELLED"]
 # Phu luc A: online khi co heartbeat trong 90 giay gan nhat
@@ -42,20 +44,55 @@ def page_params(request):
     return page, page_size
 
 
+def ensure_session_payment(session, rule, now):
+    latest_pay = Payment.objects.filter(session=session).order_by("-created_at").first()
+    if latest_pay is None and session.state == "OCCUPIED" and session.payment_status != "PAID":
+        d_min = duration_minutes(session.occupied_at, now) if session.occupied_at else 1
+        fee_amt = compute_fee(d_min, rule, session.user.source) if rule else 2000
+        if fee_amt <= 0:
+            fee_amt = 2000
+        latest_pay = Payment.objects.create(
+            session=session,
+            pay_code=new_pay_code(),
+            source=session.user.source,
+            amount=fee_amt,
+            state="PENDING",
+            created_at=now,
+            expires_at=now + timedelta(seconds=settings.PAY_TIMEOUT_SEC * 10),
+        )
+    return latest_pay
+
+
 def session_row(session):
+    now = timezone.now()
+    rule = FeeRule.objects.filter(id=1).first()
+    duration_min = session.duration_min
+    current_fee = session.fee
+    if session.occupied_at is not None:
+        calc_min = duration_minutes(session.occupied_at, now)
+        if duration_min is None:
+            duration_min = calc_min
+        if current_fee is None and rule is not None:
+            current_fee = compute_fee(calc_min, rule, session.user.source)
+    latest_pay = ensure_session_payment(session, rule, now)
+    pay_code = latest_pay.pay_code if latest_pay is not None else None
     return {
         "id": session.id,
         "user_id": session.user_id,
         "user_name": session.user.name,
         "card_uid": session.user.card_uid,
         "compartment": session.compartment.number,
+        "compartment_number": session.compartment.number,
         "state": session.state,
         "created_at": iso(session.created_at),
         "occupied_at": iso(session.occupied_at),
         "closed_at": iso(session.closed_at),
-        "duration_min": session.duration_min,
-        "fee": session.fee,
+        "duration_min": duration_min,
+        "fee": session.fee if session.fee is not None else current_fee,
+        "current_fee": current_fee if current_fee is not None else 0,
         "payment_status": session.payment_status,
+        "pay_code": pay_code,
+        "pay_url": ("http://172.20.10.3:9000/P/%s" % pay_code) if pay_code else None,
     }
 
 
@@ -137,12 +174,18 @@ def compartments(request):
             if session.occupied_at is not None:
                 duration_min = duration_minutes(session.occupied_at, now)
                 current_fee = compute_fee(duration_min, rule, session.user.source)
+            latest_pay = ensure_session_payment(session, rule, now)
+            pay_code = latest_pay.pay_code if latest_pay is not None else None
             session_data = {
                 "id": session.id,
                 "user_name": session.user.name,
+                "card_uid": session.user.card_uid,
                 "started_at": iso(session.occupied_at),
                 "duration_min": duration_min,
                 "current_fee": current_fee,
+                "payment_status": session.payment_status,
+                "pay_code": pay_code,
+                "pay_url": ("http://172.20.10.3:9000/P/%s" % pay_code) if pay_code else None,
             }
         data.append(
             {
@@ -205,6 +248,24 @@ def session_detail(request, session_id):
     session = Session.objects.select_related("user", "compartment").filter(id=session_id).first()
     if session is None:
         return fail("NOT_FOUND")
+    if session.state == "OCCUPIED" and session.payment_status != "PAID":
+        now = timezone.now()
+        existing_p = Payment.objects.filter(session=session).order_by("-created_at").first()
+        if existing_p is None:
+            rule = FeeRule.objects.filter(id=1).first()
+            d_min = duration_minutes(session.occupied_at, now)
+            fee_amt = compute_fee(d_min, rule, session.user.source) if rule else 2000
+            if fee_amt <= 0:
+                fee_amt = 2000
+            Payment.objects.create(
+                session=session,
+                pay_code=new_pay_code(),
+                source=session.user.source,
+                amount=fee_amt,
+                state="PENDING",
+                created_at=now,
+                expires_at=now + timedelta(seconds=settings.PAY_TIMEOUT_SEC * 10),
+            )
     data = session_row(session)
     events = []
     for event in Event.objects.filter(session=session).order_by("received_at", "id"):
@@ -230,15 +291,23 @@ def session_pay(request, session_id):
     if error_code != "":
         return fail(error_code)
 
+    now = timezone.now()
     with transaction.atomic():
-        session = Session.objects.select_for_update().filter(id=session_id).first()
+        session = Session.objects.select_for_update().select_related("user").filter(id=session_id).first()
         if session is None:
             return fail("NOT_FOUND")
         if session.state != "OCCUPIED":
             return fail("SESSION_CONFLICT")
-        # Chi doi payment_status, khong tao dong payments (BE 2)
+        rule = FeeRule.objects.filter(id=1).first()
+        if session.occupied_at is not None and rule is not None:
+            if session.duration_min is None:
+                session.duration_min = duration_minutes(session.occupied_at, now)
+            if session.fee is None:
+                session.fee = compute_fee(session.duration_min, rule, session.user.source)
         session.payment_status = "PAID"
         session.save()
+        # Cap nhat luon khoan thu PENDING (neu co) sang PAID khi Admin xac nhan thu tien mat
+        Payment.objects.filter(session=session, state="PENDING").update(state="PAID", paid_at=now)
     return ok({"id": session.id, "payment_status": session.payment_status})
 
 

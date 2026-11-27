@@ -4,11 +4,11 @@
 // ==============================================================================
 // 1. CẤU HÌNH KẾT NỐI WI-FI VÀ BACKEND SERVER
 // ==============================================================================
-#define WIFI_SSID           "NamPhung"        // Tên mạng Wi-Fi
-#define WIFI_PASSWORD       "123456789"    // Mật khẩu Wi-Fi
+#define WIFI_SSID           "Bt2tang3"        // Tên mạng Wi-Fi
+#define WIFI_PASSWORD       "bachien93"    // Mật khẩu Wi-Fi
 
-// Địa chỉ Backend Server (IP máy tính của bạn trên mạng Wi-Fi iPhone Hotspot: cổng 8000)
-#define BACKEND_BASE_URL    "http://172.20.10.2:8000/api/v1"
+// Địa chỉ Backend Server (IP Wi-Fi hiện tại của máy tính bạn là 172.20.10.3 - lưu ý 172.20.10.4 là IP của ESP32)
+#define BACKEND_BASE_URL    "http://192.168.1.235:9000/api/v1"
 
 // Mã thiết bị (phải khớp với ID khi tạo thiết bị trên backend bằng lệnh create_device)
 #define DEVICE_ID           "LOCKER01"
@@ -34,38 +34,34 @@
 #define LCD_ROWS            2
 
 // ==============================================================================
-// 3. SƠ ĐỒ CHÂN PHẦN CỨNG (GPIO PINOUT THEO MẠCH THỰC TẾ CỦA BẠN)
+// 3. SƠ ĐỒ CHÂN PHẦN CỨNG (GPIO PINOUT THEO MẠCH THỰC TẾ MỚI NHẤT CỦA BẠN)
 // ==============================================================================
 
 // --- 1. Màn hình OLED GME12864-49 (I2C 0x3C) ---
-#define I2C_SDA_PIN         21      // Chân SDA của OLED GME12864-49
-#define I2C_SCL_PIN         22      // Chân SCK/SCL của OLED GME12864-49
+#define I2C_SDA_PIN         21      // Chân SDA của OLED (GPIO 33)
+#define I2C_SCL_PIN         23      // Chân SCK/SCL của OLED (GPIO 34)
 
 // --- 2. Cảm biến hồng ngoại phát hiện đồ (LM393 IR) ---
-// Đã đảo đúng theo dây thực tế trên tủ của bạn: Cảm biến bạn đang đặt đồ ở Ngăn 1 nối vào GPIO 19!
-#define IR_SENSOR_COMP_1    19      // Cảm biến hồng ngoại ngăn 1 (GPIO 19: 0 = Có đồ, 1 = Trống)
-#define IR_SENSOR_COMP_2    18      // Cảm biến hồng ngoại ngăn 2 (GPIO 18: 0 = Có đồ, 1 = Trống)
+#define IR_SENSOR_COMP_1    18      // Cảm biến hồng ngoại ngăn 1 (GPIO 18)
+#define IR_SENSOR_COMP_2    2       // Cảm biến hồng ngoại ngăn 2 (GPIO 2)
 #define IR_DETECTED_LEVEL   LOW     // Mức logic LOW (0) khi đèn cảm biến sáng (phát hiện có đồ)
 
 // --- 3. Module RFID RC522 (Giao tiếp SPI tùy chỉnh) ---
-#define RFID_RST_PIN        13      // Chân RST của RC522
-#define RFID_SS_PIN         26      // Chân SDA (SS / CS) của RC522
-#define RFID_SCK_PIN        27      // Chân SCK của RC522
-#define RFID_MOSI_PIN       14      // Chân MOSI của RC522
-#define RFID_MISO_PIN       12      // Chân MISO (MI) của RC522
+#define RFID_SS_PIN         13      // Chân SDA (SS / CS) của RC522 (GPIO 13)
+#define RFID_SCK_PIN        12      // Chân SCK của RC522 (GPIO 12)
+#define RFID_MOSI_PIN       14      // Chân MOSI của RC522 (GPIO 14)
+#define RFID_MISO_PIN       27      // Chân MI (MISO) của RC522 (GPIO 27)
+#define RFID_RST_PIN        26      // Chân RST của RC522 (GPIO 26)
 
 // --- 4. Cảm biến đóng/mở cửa từ MC-38 ---
 #define SIMULATE_DOOR_SENSORS false // false: Đọc trực tiếp từ công tắc từ MC-38 thật
-#define DOOR_PIN_COMP_1     32      // Công tắc từ MC-38 ngăn 1 (GPIO 32)
-#define DOOR_PIN_COMP_2     33      // Công tắc từ MC-38 ngăn 2 (GPIO 33)
+#define DOOR_PIN_COMP_1     19      // Cảm biến từ MC-38 ngăn 1 (GPIO 19)
+#define DOOR_PIN_COMP_2     4       // Cảm biến từ MC-38 ngăn 2 (GPIO 4)
 #define DOOR_CLOSED_LEVEL   LOW     // Tiếp điểm đóng khi cửa đóng (nối GND = LOW)
 
 // --- 5. Module Relay điều khiển 2 Khóa điện LY-03 (12V) ---
-// CHÚ Ý: Vì chân 26 và 27 của bạn đã dùng cho RC522 (SS và SCK), 
-// hãy kiểm tra xem 2 Relay kích khóa LY-03 trên mạch của bạn nối vào 2 chân nào!
-// Tạm thời đặt mặc định là GPIO 4 và GPIO 5 (hoặc 16 và 17, 23 và 25):
-#define LOCK_PIN_COMP_1     16       // Kích Relay Khóa ngăn 1 (Thay đổi số chân nếu mạch dùng chân khác)
-#define LOCK_PIN_COMP_2     17       // Kích Relay Khóa ngăn 2 (Thay đổi số chân nếu mạch dùng chân khác)
+#define LOCK_PIN_COMP_1     32      // Kích Relay Khóa ngăn 1 (GPIO 32)
+#define LOCK_PIN_COMP_2     33      // Kích Relay Khóa ngăn 2 (GPIO 33)
 
 #define RELAY_ACTIVE_LEVEL   LOW     // Mức kích Relay ON để cấp 12V mở khóa
 #define RELAY_INACTIVE_LEVEL HIGH    // Mức kích Relay OFF để ngắt 12V

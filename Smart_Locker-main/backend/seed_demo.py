@@ -32,11 +32,11 @@ def run():
     viewer_user.save()
     viewer_user.groups.set([viewer_group])
 
-    # 2. FeeRule
+    # 2. FeeRule (free_min=0 de khi demo quet the lay do luon hien thanh toan Tien mat / Chuyen khoan QR)
     FeeRule.objects.update_or_create(
         id=1,
         defaults={
-            "free_min": 5,
+            "free_min": 0,
             "block_min": 60,
             "block_fee": 2000,
             "updated_at": now,

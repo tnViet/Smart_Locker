@@ -181,6 +181,220 @@ void showMessage(const char* line1, const char* line2 = "") {
   showStepScreen("SMART LOCKER", line1, line2, "");
 }
 
+// ==============================================================================
+// BỘ SINH MÃ QR VERSION 2 (25x25 Ô, ECC LEVEL L) TÍCH HỢP SẴN CHO MÀN GME12864-49
+// Không cần cài thêm thư viện ngoài! Vẽ 2x2 pixel mỗi ô (50x50px) bên trái màn OLED,
+// bên phải hiển thị Số ngăn, Số tiền, Mã giao dịch, hướng dẫn Quét QR hoặc Tiền mặt.
+// ==============================================================================
+static int qrAlnumVal(char c) {
+  if (c >= '0' && c <= '9') return c - '0';
+  if (c >= 'A' && c <= 'Z') return c - 'A' + 10;
+  if (c >= 'a' && c <= 'z') return c - 'a' + 10;
+  switch (c) {
+    case ' ': return 36; case '$': return 37; case '%': return 38;
+    case '*': return 39; case '+': return 40; case '-': return 41;
+    case '.': return 42; case '/': return 43; case ':': return 44;
+    default:  return 36;
+  }
+}
+
+static void qrAppendBits(uint8_t* data, int& bitPos, uint32_t val, int nbits) {
+  for (int i = nbits - 1; i >= 0; i--) {
+    if ((val >> i) & 1) {
+      data[bitPos >> 3] |= (1 << (7 - (bitPos & 7)));
+    }
+    bitPos++;
+  }
+}
+
+static void buildQrV2Grid(const char* text, uint8_t grid[25][25]) {
+  uint8_t isFunc[25][25];
+  memset(grid, 0, 25 * 25);
+  memset(isFunc, 0, 25 * 25);
+
+  // 1. Mã hóa chuỗi Alphanumeric vào 34 byte dữ liệu (QR Version 2-L)
+  uint8_t codewords[44];
+  memset(codewords, 0, sizeof(codewords));
+  int len = strlen(text);
+  if (len > 47) len = 47;
+
+  int bitPos = 0;
+  qrAppendBits(codewords, bitPos, 0b0010, 4); // Alphanumeric Mode
+  qrAppendBits(codewords, bitPos, len, 9);    // 9-bit char count
+  for (int i = 0; i < len; i += 2) {
+    if (i + 1 < len) {
+      int v = qrAlnumVal(text[i]) * 45 + qrAlnumVal(text[i + 1]);
+      qrAppendBits(codewords, bitPos, v, 11);
+    } else {
+      qrAppendBits(codewords, bitPos, qrAlnumVal(text[i]), 6);
+    }
+  }
+  int rem = 34 * 8 - bitPos;
+  if (rem > 4) rem = 4;
+  qrAppendBits(codewords, bitPos, 0, rem);
+  while (bitPos & 7) qrAppendBits(codewords, bitPos, 0, 1);
+  uint8_t padByte = 0xEC;
+  while ((bitPos >> 3) < 34) {
+    codewords[bitPos >> 3] = padByte;
+    bitPos += 8;
+    padByte = (padByte == 0xEC) ? 0x11 : 0xEC;
+  }
+
+  // 2. Tính 10 byte sửa lỗi Reed-Solomon trên GF(256) (đa thức 0x11D)
+  uint8_t gfExp[512], gfLog[256];
+  int x = 1;
+  for (int i = 0; i < 255; i++) {
+    gfExp[i] = x;
+    gfLog[x] = i;
+    x <<= 1;
+    if (x & 0x100) x ^= 0x11D;
+  }
+  for (int i = 255; i < 512; i++) gfExp[i] = gfExp[i - 255];
+
+  const uint8_t gen[10] = {216, 194, 159, 111, 199, 94, 95, 113, 157, 193};
+  uint8_t ecc[10];
+  memset(ecc, 0, sizeof(ecc));
+  for (int i = 0; i < 34; i++) {
+    uint8_t factor = codewords[i] ^ ecc[0];
+    memmove(&ecc[0], &ecc[1], 9);
+    ecc[9] = 0;
+    if (factor != 0) {
+      for (int j = 0; j < 10; j++) {
+        ecc[j] ^= gfExp[gfLog[gen[j]] + gfLog[factor]];
+      }
+    }
+  }
+  memcpy(&codewords[34], ecc, 10);
+
+  // 3. Vẽ các mẫu định vị Finder Patterns (3 góc), Alignment Pattern (18,18) & Timing
+  auto setFinder = [&](int r0, int c0) {
+    for (int dr = -1; dr <= 7; dr++) {
+      for (int dc = -1; dc <= 7; dc++) {
+        int r = r0 + dr, c = c0 + dc;
+        if (r >= 0 && r < 25 && c >= 0 && c < 25) {
+          bool dark = (dr >= 0 && dr <= 6 && dc >= 0 && dc <= 6) &&
+                      (dr == 0 || dr == 6 || dc == 0 || dc == 6 || (dr >= 2 && dr <= 4 && dc >= 2 && dc <= 4));
+          grid[r][c] = dark ? 1 : 0;
+          isFunc[r][c] = 1;
+        }
+      }
+    }
+  };
+  setFinder(0, 0);
+  setFinder(0, 18);
+  setFinder(18, 0);
+
+  for (int dr = -2; dr <= 2; dr++) {
+    for (int dc = -2; dc <= 2; dc++) {
+      bool dark = (abs(dr) == 2 || abs(dc) == 2 || (dr == 0 && dc == 0));
+      grid[18 + dr][18 + dc] = dark ? 1 : 0;
+      isFunc[18 + dr][18 + dc] = 1;
+    }
+  }
+
+  for (int i = 8; i < 17; i++) {
+    grid[6][i] = (i % 2 == 0) ? 1 : 0; isFunc[6][i] = 1;
+    grid[i][6] = (i % 2 == 0) ? 1 : 0; isFunc[i][6] = 1;
+  }
+
+  // Đặt trước vùng Format Info & Dark Module
+  for (int i = 0; i < 9; i++) {
+    if (i != 6) { isFunc[8][i] = 1; isFunc[i][8] = 1; }
+  }
+  for (int i = 17; i < 25; i++) {
+    isFunc[8][i] = 1;
+    isFunc[i][8] = 1;
+  }
+  grid[17][8] = 1; // Dark module
+
+  // 4. Điền 44 byte dữ liệu + ECC theo đường zíc-zắc kèm Mask 0 ((r + c) % 2 == 0)
+  int bitIdx = 0;
+  int totalBits = 44 * 8;
+  bool upward = true;
+  for (int right = 24; right >= 1; right -= 2) {
+    if (right == 6) right = 5;
+    for (int vert = 0; vert < 25; vert++) {
+      int r = upward ? (24 - vert) : vert;
+      for (int j = 0; j < 2; j++) {
+        int c = right - j;
+        if (!isFunc[r][c]) {
+          bool bit = false;
+          if (bitIdx < totalBits) {
+            bit = ((codewords[bitIdx >> 3] >> (7 - (bitIdx & 7))) & 1) != 0;
+            bitIdx++;
+          }
+          if (((r + c) & 1) == 0) bit = !bit; // Mask 0
+          grid[r][c] = bit ? 1 : 0;
+        }
+      }
+    }
+    upward = !upward;
+  }
+
+  // 5. Ghi 15 bit Format Info cho ECC Level L + Mask 0 (0x77C4)
+  const uint16_t fmt = 0x77C4;
+  const int r1[15] = {8,8,8,8,8,8,8,8,7,5,4,3,2,1,0};
+  const int c1[15] = {0,1,2,3,4,5,7,8,8,8,8,8,8,8,8};
+  const int r2[15] = {24,23,22,21,20,19,18,8,8,8,8,8,8,8,8};
+  const int c2[15] = {8,8,8,8,8,8,8,17,18,19,20,21,22,23,24};
+  for (int i = 0; i < 15; i++) {
+    uint8_t b = (fmt >> (14 - i)) & 1;
+    grid[r1[i]][c1[i]] = b;
+    grid[r2[i]][c2[i]] = b;
+  }
+}
+
+void showQrPaymentScreen(int compartment, int fee, const char* qrUrl, int remainSec) {
+  const char* payCode = qrUrl;
+  const char* lastSlash = strrchr(qrUrl, '/');
+  if (lastSlash != nullptr && strlen(lastSlash + 1) > 0) {
+    payCode = lastSlash + 1;
+  }
+
+#if defined(USE_OLED_SSD1306)
+  uint8_t qrGrid[25][25];
+  buildQrV2Grid(qrUrl, qrGrid);
+
+  display.clearDisplay();
+  // Khung trắng Quiet-Zone 56x56 bên trái màn hình (x=1..56, y=4..59)
+  display.fillRect(1, 4, 56, 56, SSD1306_WHITE);
+  // Vẽ mã QR 25x25 với kích thước 2x2 pixel mỗi ô (50x50px)
+  for (int r = 0; r < 25; r++) {
+    for (int c = 0; c < 25; c++) {
+      if (qrGrid[r][c]) {
+        display.fillRect(4 + c * 2, 7 + r * 2, 2, 2, SSD1306_BLACK);
+      }
+    }
+  }
+
+  // Bên phải màn hình (x=60..127): Thông tin phí, mã CK & 2 phương thức (Quét QR / Tiền mặt)
+  display.setTextSize(1);
+  display.setTextColor(SSD1306_WHITE);
+
+  display.setCursor(60, 3);
+  display.printf("NGAN SO %d", compartment);
+
+  display.setCursor(60, 15);
+  display.printf("%d VND", fee);
+
+  display.setCursor(60, 27);
+  display.printf("Ma:%s", payCode);
+
+  display.setCursor(60, 40);
+  display.print("1.Quet QR");
+
+  display.setCursor(60, 52);
+  display.printf("2.TM(%ds)", remainSec > 0 ? remainSec : 0);
+
+  display.display();
+#else
+  char l1[20], l2[20];
+  snprintf(l1, sizeof(l1), "Phi:%dd #%s", fee, payCode);
+  snprintf(l2, sizeof(l2), "QR/TienMat(%ds)", remainSec);
+  showMessage(l1, l2);
+#endif
+}
+
 // Màn hình chờ: Báo rõ "MỜI QUÉT THẺ" và hiển thị trạng thái thực tế của 2 ngăn
 void showIdleStatus() {
 #if defined(USE_OLED_SSD1306)
@@ -361,20 +575,47 @@ void setupHardware() {
   }
 }
 
+// Bất biến I4 (Bảng II trong Báo cáo):
+// command_id lặp không tạo xung relay thứ hai (lưu bền vững trong NVS qua các lần reset).
+bool isDuplicateCommandId(uint32_t cmdId) {
+  if (cmdId == 0) return false;
+  preferences.begin("locker", true);
+  uint32_t lastCmd = preferences.getUInt("last_cmd_id", 0);
+  preferences.end();
+  return (cmdId == lastCmd);
+}
+
+void recordExecutedCommandId(uint32_t cmdId) {
+  if (cmdId == 0) return;
+  preferences.begin("locker", false);
+  preferences.putUInt("last_cmd_id", cmdId);
+  preferences.end();
+}
+
 // Cấp điện 12V trong khoảng ngắn (unlockMs = 800ms) để chốt LY-03 thụt vào mở cửa,
 // sau đó tự động ngắt điện ngay để lò xo đẩy chốt ra sẵn sàng khóa lại khi đóng cửa.
-void triggerUnlock(int compartment, unsigned int unlockMs) {
-  if (compartment != 1 && compartment != 2) return;
+// Tuân thủ Bất biến I4: Kiểm tra command_id chống kích xung relay lặp lần thứ hai.
+bool triggerUnlock(int compartment, unsigned int unlockMs, uint32_t commandId = 0) {
+  if (compartment != 1 && compartment != 2) return false;
+
+  if (commandId > 0 && isDuplicateCommandId(commandId)) {
+    Serial.printf("[INVARIANT I4] Tu choi xung relay thu 2 cho command_id=%u (chong lap an toan)\n", commandId);
+    return false;
+  }
+  if (commandId > 0) {
+    recordExecutedCommandId(commandId);
+  }
 
   int pin = (compartment == 1) ? LOCK_PIN_COMP_1 : LOCK_PIN_COMP_2;
   if (unlockMs < 300) unlockMs = DEFAULT_UNLOCK_MS;
   if (unlockMs > MAX_UNLOCK_MS) unlockMs = MAX_UNLOCK_MS;
 
-  Serial.printf("[LOCK LY-03] Mo khoa Ngan %d (%u ms)\n", compartment, unlockMs);
+  Serial.printf("[LOCK LY-03] Mo khoa Ngan %d (%u ms, cmd_id=%u)\n", compartment, unlockMs, commandId);
   digitalWrite(pin, RELAY_ACTIVE_LEVEL);
   delay(unlockMs);
   digitalWrite(pin, RELAY_INACTIVE_LEVEL);
   Serial.printf("[LOCK LY-03] Da ngat dien Ngan %d (chot tu tho ra nho lo xo)\n", compartment);
+  return true;
 }
 
 // Đọc nhanh xem có thẻ RFID đang đặt trên đầu đọc RC522 hay không (dùng khi quẹt thẻ gộp phí)
@@ -396,14 +637,44 @@ bool pollRfidUid(char* outUid) {
 }
 
 // ==============================================================================
-// 6. MODULE GIAO TIẾP HTTP API VỚI BACKEND
+// 6. MODULE GIAO TIẾP HTTP API VỚI BACKEND (TỰ ĐỘNG TÌM IP MÁY TÍNH TRÊN HOTSPOT)
 // ==============================================================================
+String activeBackendBaseUrl = BACKEND_BASE_URL;
+
+// Nếu IP cấu hình trả về lỗi -1 (do Hotspot đổi IP máy tính hoặc điền nhầm IP của chính ESP32),
+// ESP32 tự động dò nhanh các IP trong cùng dải mạng (cổng 9000 và 8000) để tìm máy tính chạy Backend!
+bool autoDiscoverBackendOnSubnet() {
+  if (WiFi.status() != WL_CONNECTED) return false;
+  IPAddress myIp = WiFi.localIP();
+  const int ports[2] = {9000, 8000};
+
+  Serial.println("[AUTO-DISCOVER] Dang tim IP may tinh chay Backend trong mang...");
+  for (int p = 0; p < 2; p++) {
+    int port = ports[p];
+    for (int host = 2; host <= 14; host++) {
+      if (host == myIp[3]) continue; // Bỏ qua IP của chính ESP32
+      IPAddress candidate(myIp[0], myIp[1], myIp[2], host);
+      WiFiClient testClient;
+      if (testClient.connect(candidate, port, 250)) {
+        testClient.stop();
+        char newBase[96];
+        snprintf(newBase, sizeof(newBase), "http://%d.%d.%d.%d:%d/api/v1",
+                 candidate[0], candidate[1], candidate[2], candidate[3], port);
+        activeBackendBaseUrl = String(newBase);
+        Serial.printf("[AUTO-DISCOVER] Tim thay Backend tai: %s\n", activeBackendBaseUrl.c_str());
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
 String postHttp(const char* endpoint, const String& jsonPayload) {
   if (WiFi.status() != WL_CONNECTED) return "";
 
   HTTPClient http;
   char url[128];
-  snprintf(url, sizeof(url), "%s%s", BACKEND_BASE_URL, endpoint);
+  snprintf(url, sizeof(url), "%s%s", activeBackendBaseUrl.c_str(), endpoint);
 
   http.begin(url);
   http.setTimeout(5000);
@@ -414,6 +685,17 @@ String postHttp(const char* endpoint, const String& jsonPayload) {
   http.addHeader("Authorization", authHeader);
 
   int httpCode = http.POST(jsonPayload);
+  if (httpCode < 0) {
+    http.end();
+    if (autoDiscoverBackendOnSubnet()) {
+      snprintf(url, sizeof(url), "%s%s", activeBackendBaseUrl.c_str(), endpoint);
+      http.begin(url);
+      http.setTimeout(5000);
+      http.addHeader("Content-Type", "application/json");
+      http.addHeader("Authorization", authHeader);
+      httpCode = http.POST(jsonPayload);
+    }
+  }
   String response = "";
 
   if (httpCode > 0 && httpCode < 500) {
@@ -436,7 +718,7 @@ String getHttp(const char* endpointWithQuery) {
 
   HTTPClient http;
   char url[128];
-  snprintf(url, sizeof(url), "%s%s", BACKEND_BASE_URL, endpointWithQuery);
+  snprintf(url, sizeof(url), "%s%s", activeBackendBaseUrl.c_str(), endpointWithQuery);
 
   http.begin(url);
   http.setTimeout(5000);
@@ -445,6 +727,16 @@ String getHttp(const char* endpointWithQuery) {
   http.addHeader("Authorization", authHeader);
 
   int httpCode = http.GET();
+  if (httpCode < 0) {
+    http.end();
+    if (autoDiscoverBackendOnSubnet()) {
+      snprintf(url, sizeof(url), "%s%s", activeBackendBaseUrl.c_str(), endpointWithQuery);
+      http.begin(url);
+      http.setTimeout(5000);
+      http.addHeader("Authorization", authHeader);
+      httpCode = http.GET();
+    }
+  }
   String response = "";
 
   if (httpCode > 0 && httpCode < 500) {
@@ -581,20 +873,18 @@ void sendCommandAck(int commandId, const char* result) {
 // 2. Người dùng để đồ -> Cảm biến hồng ngoại xác nhận CÓ ĐỒ (ITEM_IN)
 // 3. Người dùng đóng cửa (MC-38 đóng, hoặc tự động khóa sau 6s khi đã xác nhận có đồ)
 // 4. Báo DOOR_CLOSED (has_item = true) -> Bắt đầu tính thời gian gửi đồ!
-void runDepositFlow(int compartment, uint32_t sessionId, unsigned int unlockMs, unsigned int doorTimeoutSec) {
+void runDepositFlow(int compartment, uint32_t sessionId, unsigned int unlockMs, unsigned int doorTimeoutSec, uint32_t commandId = 0) {
   activeSessionId[compartment] = sessionId;
-  int otherComp = (compartment == 1) ? 2 : 1;
-  bool otherInitialItem = checkHasItem(otherComp);
 
   char title[24];
   snprintf(title, sizeof(title), "GUI DO - NGAN SO %d", compartment);
   showStepScreen(title, "1. Dang mo khoa...", "Chot LY-03 thut vao", "Moi mo cua bo do!");
 
-  // Kích xung 12V mở khóa LY-03 rồi ngắt điện ngay
-  triggerUnlock(compartment, unlockMs);
+  // Kích xung 12V mở khóa LY-03 theo command_id duy nhất (Bất biến I4) rồi ngắt điện ngay
+  triggerUnlock(compartment, unlockMs, commandId);
 
-  // Báo cửa mở lên Backend
-  bool itemNow = checkHasItem(compartment) || (!otherInitialItem && checkHasItem(otherComp));
+  // Báo cửa mở lên Backend (chỉ đọc cảm biến đúng của ngăn đang thao tác)
+  bool itemNow = checkHasItem(compartment);
   lastDoorClosed[compartment] = false;
   lastHasItem[compartment]    = itemNow;
   sendHardwareEvent("DOOR_OPENED", sessionId, compartment, itemNow);
@@ -604,8 +894,7 @@ void runDepositFlow(int compartment, uint32_t sessionId, unsigned int unlockMs, 
   bool doorWasOpenedByReed    = !checkDoorClosed(compartment);
 
   while ((millis() - startTime) < (unsigned long)doorTimeoutSec * 1000) {
-    // Nhận diện có đồ từ cảm biến của ngăn đang mở (hoặc nếu người dùng đặt trước mắt cảm biến còn lại đang trống)
-    bool curItem = checkHasItem(compartment) || (!otherInitialItem && checkHasItem(otherComp));
+    bool curItem = checkHasItem(compartment);
     bool curDoor = checkDoorClosed(compartment);
 
     if (!curDoor) {
@@ -643,7 +932,7 @@ void runDepositFlow(int compartment, uint32_t sessionId, unsigned int unlockMs, 
     delay(150);
   }
 
-  bool finalHasItem = checkHasItem(compartment) || (!otherInitialItem && checkHasItem(otherComp));
+  bool finalHasItem = checkHasItem(compartment);
   lastDoorClosed[compartment] = checkDoorClosed(compartment);
   lastHasItem[compartment]    = finalHasItem;
 
@@ -661,26 +950,19 @@ void runDepositFlow(int compartment, uint32_t sessionId, unsigned int unlockMs, 
   delay(2500);
 }
 
-// Quy trình LẤY ĐỒ (PICKUP - GỘP PHÍ VÀO VÉ GỬI XE):
-// 1. Quét lại thẻ gửi xe -> Hệ thống tìm đúng ngăn đã gửi & mở khóa ngay lập tức (không chờ QR)
-// 2. Tính thời gian & phí sử dụng -> Hiển thị phí được cộng gộp vào thẻ bãi xe khi lấy xe
-// 3. Người dùng lấy đồ ra -> Cảm biến xác nhận đã lấy đồ (ITEM_OUT) -> Đóng cửa -> Giải phóng ngăn về FREE
-void runPickupFlow(int compartment, uint32_t sessionId, int durationMin, int fee, unsigned int unlockMs, unsigned int doorTimeoutSec) {
-  int otherComp = (compartment == 1) ? 2 : 1;
-  bool usePrimary = checkHasItem(compartment);
-  bool useOther   = !usePrimary && checkHasItem(otherComp);
-
+// Quy trình LẤY ĐỒ (SAU KHI ĐÃ XÁC NHẬN THANH TOÁN QR HOẶC TIỀN MẶT):
+void runPickupFlow(int compartment, uint32_t sessionId, int durationMin, int fee, unsigned int unlockMs, unsigned int doorTimeoutSec, uint32_t commandId = 0) {
   char title[24];
   snprintf(title, sizeof(title), "LAY DO - NGAN SO %d", compartment);
 
   char feeLine[24];
   snprintf(feeLine, sizeof(feeLine), "TG: %dp | Phi: %dd", durationMin, fee);
-  showStepScreen(title, feeLine, "Gop phi vao the xe!", "Dang mo khoa tu...");
+  showStepScreen(title, feeLine, "Da xac nhan thanh toan", "Dang mo khoa lay do...");
 
-  // Kích xung 12V mở khóa LY-03 rồi ngắt điện ngay
-  triggerUnlock(compartment, unlockMs);
+  // Kích xung 12V mở khóa LY-03 theo command_id duy nhất (Bất biến I4) rồi ngắt điện ngay
+  triggerUnlock(compartment, unlockMs, commandId);
 
-  bool itemNow = usePrimary ? checkHasItem(compartment) : (useOther ? checkHasItem(otherComp) : false);
+  bool itemNow = checkHasItem(compartment);
   lastDoorClosed[compartment] = false;
   lastHasItem[compartment]    = itemNow;
   sendHardwareEvent("DOOR_OPENED", sessionId, compartment, itemNow);
@@ -690,7 +972,7 @@ void runPickupFlow(int compartment, uint32_t sessionId, int durationMin, int fee
   bool doorWasOpenedByReed      = !checkDoorClosed(compartment);
 
   while ((millis() - startTime) < (unsigned long)doorTimeoutSec * 1000) {
-    bool curItem = usePrimary ? checkHasItem(compartment) : (useOther ? checkHasItem(otherComp) : checkHasItem(compartment));
+    bool curItem = checkHasItem(compartment);
     bool curDoor = checkDoorClosed(compartment);
 
     if (!curDoor) {
@@ -708,7 +990,7 @@ void runPickupFlow(int compartment, uint32_t sessionId, int durationMin, int fee
     }
 
     if (curItem) {
-      showStepScreen(title, feeLine, "Moi lay do ra ngoai", "Phi tinh khi lay xe");
+      showStepScreen(title, feeLine, "Moi lay do ra ngoai", "Sau do dong cua tu");
     } else {
       unsigned long emptySec = (millis() - itemTakenMillis) / 1000;
       if ((doorWasOpenedByReed && curDoor && emptySec >= 1) || (emptySec >= 3)) {
@@ -722,7 +1004,7 @@ void runPickupFlow(int compartment, uint32_t sessionId, int durationMin, int fee
     delay(150);
   }
 
-  bool finalHasItem = usePrimary ? checkHasItem(compartment) : (useOther ? checkHasItem(otherComp) : false);
+  bool finalHasItem = checkHasItem(compartment);
   lastDoorClosed[compartment] = checkDoorClosed(compartment);
   lastHasItem[compartment]    = finalHasItem;
 
@@ -731,24 +1013,29 @@ void runPickupFlow(int compartment, uint32_t sessionId, int durationMin, int fee
   if (!finalHasItem) {
     activeSessionId[compartment] = 0;
     compStatus[compartment]      = "FREE";
-    showStepScreen(title, "DA LAY DO XONG!", feeLine, "Tinh tien khi lay xe");
+    showStepScreen(title, "DA LAY DO XONG!", feeLine, "Cam on quy khach!");
   } else {
-    showStepScreen(title, "Van con do trong tu", "Giu nguyen phien!", "");
+    showStepScreen(title, "Van con do trong tu", "Quet lai the de lay!", "");
   }
   delay(2500);
 }
 
-// Xử lý lệnh mở ngăn từ xa trên Web Dashboard
+// Xử lý lệnh mở ngăn từ xa trên Web Dashboard (Tuân thủ Bất biến I4: command_id lặp không tạo xung thứ 2)
 void executePendingCommands(JsonArray commands) {
   for (JsonObject cmd : commands) {
-    int cmdId    = cmd["command_id"] | 0;
-    int comp     = cmd["compartment"] | 0;
-    int unlockMs = cmd["unlock_ms"] | DEFAULT_UNLOCK_MS;
+    uint32_t cmdId = cmd["command_id"] | 0;
+    int comp       = cmd["compartment"] | 0;
+    int unlockMs   = cmd["unlock_ms"] | DEFAULT_UNLOCK_MS;
     if (cmdId <= 0 || (comp != 1 && comp != 2)) continue;
 
-    Serial.printf("[ADMIN COMMAND] Mo thu cong ngan %d (ID %d)\n", comp, cmdId);
+    Serial.printf("[ADMIN COMMAND] Mo thu cong ngan %d (cmd_id=%u)\n", comp, cmdId);
+    if (isDuplicateCommandId(cmdId)) {
+      Serial.printf("[INVARIANT I4] Bo qua xung relay lap cho cmd_id=%u, chi gui lai ACK\n", cmdId);
+      sendCommandAck(cmdId, "DONE");
+      continue;
+    }
     sendCommandAck(cmdId, "DONE");
-    runPickupFlow(comp, activeSessionId[comp], 0, 0, unlockMs, DEFAULT_DOOR_TIMEOUT_SEC);
+    runPickupFlow(comp, activeSessionId[comp], 0, 0, unlockMs, DEFAULT_DOOR_TIMEOUT_SEC, cmdId);
     showIdleStatus();
   }
 }
@@ -905,22 +1192,91 @@ void processCardScan(const char* cardUid) {
   JsonObject data         = doc["data"];
   const char* action      = data["action"] | "";
   uint32_t sessionId      = data["session_id"] | 0;
+  uint32_t commandId      = data["command_id"] | 0;
   int compartment         = data["compartment"] | 0;
   unsigned int unlockMs   = data["unlock_ms"] | DEFAULT_UNLOCK_MS;
   unsigned int timeoutSec = data["timeout_sec"] | DEFAULT_DOOR_TIMEOUT_SEC;
   int durationMin         = data["duration_min"] | 0;
   int fee                 = data["fee"] | 0;
 
-  // 1. GỬI ĐỒ: Tự chọn ngăn trống -> Mở khóa -> Để đồ -> Cảm biến xác nhận -> Đóng tủ -> Tính giờ
+  // 1. GỬI ĐỒ (STORED): Xác minh chủ thể (source, external_id) -> Cấp ngăn -> Mở khóa theo command_id -> MC-38 & IR
   if (strcmp(action, "DEPOSIT") == 0) {
-    runDepositFlow(compartment, sessionId, unlockMs, timeoutSec);
+    runDepositFlow(compartment, sessionId, unlockMs, timeoutSec, commandId);
   }
-  // 2. LẤY ĐỒ (GỘP PHÍ VÀO VÉ GỬI XE - KHÔNG CẦN CHỜ THANH TOÁN QR):
-  // Quét lại thẻ -> Tìm đúng ngăn đã gửi -> Mở tủ ngay lập tức -> Tính thời gian & phí cộng vào lúc lấy xe!
-  else if (strcmp(action, "PICKUP") == 0 || strcmp(action, "PAYMENT") == 0) {
+  // 2. LẤY ĐỒ ĐÃ THANH TOÁN HOẶC MIỄN PHÍ (PICKUP):
+  else if (strcmp(action, "PICKUP") == 0) {
     unsigned int openMs   = (unlockMs >= 300) ? unlockMs : DEFAULT_UNLOCK_MS;
     unsigned int openTout = (timeoutSec > 0) ? timeoutSec : DEFAULT_DOOR_TIMEOUT_SEC;
-    runPickupFlow(compartment, sessionId, durationMin, fee, openMs, openTout);
+    runPickupFlow(compartment, sessionId, durationMin, fee, openMs, openTout, commandId);
+  }
+  // 3. KẾT HỢP THANH TOÁN CHUYỂN KHOẢN QR & TIỀN MẶT (PAYMENT):
+  // - Chuyển khoản: Vẽ mã QR 25x25 (2x2px = 50x50px) trực tiếp lên màn GME12864-49 để khách quét bằng điện thoại
+  // - Tiền mặt: Admin bấm vào Chi tiết phiên trên Web Dashboard -> "Xác nhận thu Tiền mặt"
+  // Khi 1 trong 2 cách hoàn tất, /payment/check trả về paid=true -> Mở khóa tủ ngay!
+  else if (strcmp(action, "PAYMENT") == 0) {
+    const char* qrUrl = data["qr"] | "";
+    int payTimeoutSec = data["pay_timeout_sec"] | 120;
+
+    Serial.printf("[PAYMENT] Ngan %d | Phi: %d VND | QR: %s\n", compartment, fee, qrUrl);
+    showQrPaymentScreen(compartment, fee, qrUrl, payTimeoutSec);
+
+    unsigned long payStart = millis();
+    unsigned long lastPoll = 0;
+    unsigned long lastTick = 0;
+    bool paidSuccess = false;
+
+    while ((millis() - payStart) < (unsigned long)payTimeoutSec * 1000) {
+      int remainSec = payTimeoutSec - (int)((millis() - payStart) / 1000);
+
+      // Cập nhật bộ đếm giây trên màn hình QR mỗi 1 giây
+      if (millis() - lastTick >= 1000) {
+        lastTick = millis();
+        showQrPaymentScreen(compartment, fee, qrUrl, remainSec);
+      }
+
+      // Kiểm tra trạng thái thanh toán (cả Tiền mặt từ Admin Dashboard lẫn Chuyển khoản từ trang QR) mỗi 2 giây
+      if (millis() - lastPoll >= PAYMENT_POLL_MS) {
+        lastPoll = millis();
+
+        char chkReqId[24];
+        char chkTime[32];
+        getNextRequestId(chkReqId, sizeof(chkReqId));
+        getDeviceTime(chkTime, sizeof(chkTime));
+
+        StaticJsonDocument<256> chkDoc;
+        chkDoc["device_id"]   = DEVICE_ID;
+        chkDoc["request_id"]  = chkReqId;
+        chkDoc["device_time"] = chkTime;
+        chkDoc["session_id"]  = sessionId;
+
+        String chkBody;
+        serializeJson(chkDoc, chkBody);
+
+        String chkResp = postHttp("/payment/check", chkBody);
+        if (chkResp.length() > 0) {
+          StaticJsonDocument<512> chkResDoc;
+          if (deserializeJson(chkResDoc, chkResp) == DeserializationError::Ok && (chkResDoc["success"] | false)) {
+            if (chkResDoc["data"]["paid"] | false) {
+              paidSuccess = true;
+              int openComp          = chkResDoc["data"]["compartment"] | compartment;
+              unsigned int openMs   = chkResDoc["data"]["unlock_ms"] | DEFAULT_UNLOCK_MS;
+              unsigned int openTout = chkResDoc["data"]["timeout_sec"] | DEFAULT_DOOR_TIMEOUT_SEC;
+
+              showStepScreen("DA THANH TOAN!", "Xac nhan thanh cong", "Dang mo khoa tu...", "Moi lay do ra!");
+              delay(700);
+              runPickupFlow(openComp, sessionId, durationMin, fee, openMs, openTout, commandId);
+              break;
+            }
+          }
+        }
+      }
+      delay(100);
+    }
+
+    if (!paidSuccess) {
+      showStepScreen("HET GIO THANH TOAN", "Phien van duoc giu", "Quet lai the de mo", "");
+      delay(2500);
+    }
   }
 }
 

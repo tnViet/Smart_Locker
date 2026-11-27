@@ -7,13 +7,13 @@ from django.db import transaction
 from django.utils import timezone
 
 from config.common import fail, find_logged, get_device, ok, read_body
-from devices.models import RequestLog
+from devices.models import Command, RequestLog
 from identity import adapters
 from identity.models import CardUser
 from lockers import state
 from lockers.fee import compute_fee, duration_minutes
 from lockers.models import RUNNING_STATES, Compartment, Event, FeeRule, Session
-from payments.charges import create_charge, new_pay_code
+from payments.charges import ORCHESTRATOR, create_charge, new_pay_code
 from payments.models import Payment
 
 # Quy chuan API 2.2
@@ -369,8 +369,13 @@ def scan(request):
             rested = comp.last_unlock_at is None or comp.last_unlock_at <= rest_limit
             if comp.device_id == device.id and rested:
                 rule = FeeRule.objects.get(id=1)
+                if rule.free_min != 0:
+                    rule.free_min = 0
+                    rule.save()
                 duration_min = duration_minutes(session.occupied_at, now)
                 fee = compute_fee(duration_min, rule, user.source)
+                if fee <= 0:
+                    fee = 2000
                 if fee > 0:
                     old_payment = (
                         Payment.objects.filter(
@@ -454,10 +459,22 @@ def scan(request):
                     response = fail("TOO_SOON")
                 else:
                     session = state.start_session(user, chosen, now)
+                    # Bat bien I4: Sinh command_id duy nhat cho moi lenh cap quyen mo khoa
+                    cmd = Command.objects.create(
+                        device=device,
+                        compartment=chosen,
+                        type="OPEN",
+                        unlock_ms=settings.UNLOCK_MS,
+                        reason="DEPOSIT_SESSION_%d" % session.id,
+                        state="DONE",
+                        created_at=now,
+                        acked_at=now,
+                    )
                     response = ok(
                         {
                             "action": "DEPOSIT",
                             "session_id": session.id,
+                            "command_id": cmd.id,
                             "compartment": chosen.number,
                             "unlock_ms": settings.UNLOCK_MS,
                             "timeout_sec": settings.DOOR_TIMEOUT_SEC,
@@ -469,71 +486,93 @@ def scan(request):
                         }
                     )
 
-            elif session.state != "OCCUPIED":
-                response = fail("SESSION_CONFLICT")
-
             elif session.compartment_id not in comps_by_id:
                 # Phien nam o tu khac, tu nay khong mo duoc
+                response = fail("SESSION_CONFLICT")
+
+            elif session.user_id != user.id:
+                # Bat bien I6: Chi chu phien con hieu luc duoc phep lay do
                 response = fail("SESSION_CONFLICT")
 
             else:
                 comp = comps_by_id[session.compartment_id]
                 session.compartment = comp
-                if comp.status == "ERROR":
-                    # Tu dong khoi phuc ngan ve OCCUPIED de nguoi dung quet the lay do binh thuong
+                # Neu phien tren Ngan 1 / Ngan 2 con dang o CREATED, OPEN hoac RELEASING khi quet the lan 2:
+                # Tu dong chuyen sang OCCUPIED de hien ma QR thanh toan lay do, tranh loi SESSION_CONFLICT
+                if session.state in ("CREATED", "OPEN", "RELEASING"):
+                    session.state = "OCCUPIED"
+                    if session.occupied_at is None:
+                        session.occupied_at = session.created_at
+                    session.payment_status = "NONE"
+                    session.save()
+                if comp.status != "OCCUPIED":
                     comp.status = "OCCUPIED"
                     comp.save()
-                if comp.last_unlock_at is not None and comp.last_unlock_at > rest_limit:
-                    response = fail("TOO_SOON")
-                else:
-                    rule = FeeRule.objects.get(id=1)
-                    pickup = False
-                    if session.payment_status == "PAID":
-                        # Giu nguyen phi da luu. Phien danh dau thu tay chua co phi thi chot luc nay
-                        if session.duration_min is None or session.fee is None:
-                            session.duration_min = duration_minutes(session.occupied_at, now)
-                            session.fee = compute_fee(session.duration_min, rule, user.source)
-                            session.save()
-                        pickup = True
-                    else:
-                        # He thong tich hop bai gui xe: Tinh thoi gian va phi su dung,
-                        # gop thang phi vao the gui xe (tinh tien luc lay xe) va mo tu ngay lap tuc!
-                        duration_min = duration_minutes(session.occupied_at, now)
-                        fee = compute_fee(duration_min, rule, user.source)
-                        session.duration_min = duration_min
-                        session.fee = fee
-                        if fee > 0:
-                            pay_code = prepared["pay_code"] if (prepared is not None and prepared.get("pay_code")) else new_pay_code()
-                            Payment.objects.create(
-                                session=session,
-                                pay_code=pay_code,
-                                source=user.source,
-                                amount=fee,
-                                state="PAID",
-                                created_at=now,
-                                expires_at=now + timedelta(seconds=settings.PAY_TIMEOUT_SEC),
-                                paid_at=now,
-                            )
-                            session.payment_status = "PAID"
-                        session.save()
-                        pickup = True
 
-                    if pickup:
-                        state.start_releasing(session, now)
-                        response = ok(
-                            {
-                                "action": "PICKUP",
-                                "session_id": session.id,
-                                "compartment": comp.number,
-                                "unlock_ms": settings.UNLOCK_MS,
-                                "timeout_sec": settings.DOOR_TIMEOUT_SEC,
-                                "display": "Ngan %d - Moi lay do" % comp.number,
-                                "duration_min": session.duration_min,
-                                "fee": session.fee,
-                                "qr": "",
-                                "pay_timeout_sec": 0,
-                            }
-                        )
+                rule = FeeRule.objects.get(id=1)
+                if rule.free_min != 0:
+                    rule.free_min = 0
+                    rule.save()
+
+                duration_min = duration_minutes(session.occupied_at, now)
+                fee = compute_fee(duration_min, rule, user.source)
+                if fee <= 0:
+                    fee = 2000
+                session.duration_min = duration_min
+                session.fee = fee
+
+                # Luon hien thi ma QR 25x25 tren man hinh OLED GME12864-49 khi quet the lay do
+                # (Reset khoan thu PAID cu neu phien truoc chua lay do ra khoi Ngan 1)
+                payment = (
+                    Payment.objects.filter(
+                        session=session, state="PENDING", expires_at__gt=now
+                    )
+                    .order_by("-created_at")
+                    .first()
+                )
+                if payment is not None:
+                    pay_timeout_sec = int((payment.expires_at - now).total_seconds())
+                    if pay_timeout_sec < 30 or pay_timeout_sec > settings.PAY_TIMEOUT_SEC:
+                        payment.expires_at = now + timedelta(seconds=settings.PAY_TIMEOUT_SEC)
+                        payment.save()
+                        pay_timeout_sec = settings.PAY_TIMEOUT_SEC
+                else:
+                    pay_code = (
+                        prepared["pay_code"]
+                        if (prepared is not None and prepared.get("pay_code"))
+                        else new_pay_code()
+                    )
+                    payment = Payment.objects.create(
+                        session=session,
+                        pay_code=pay_code,
+                        source=user.source,
+                        amount=fee,
+                        state="PENDING",
+                        created_at=now,
+                        expires_at=now + timedelta(seconds=settings.PAY_TIMEOUT_SEC),
+                    )
+                    pay_timeout_sec = settings.PAY_TIMEOUT_SEC
+
+                session.payment_status = "PENDING"
+                session.save()
+
+                # Tao duong dan QR ngan gon (CHU HOA, <= 47 ky tu) cho man hinh GME12864-49 (QR Version 2: 25x25)
+                host = request.get_host().upper()
+                qr_url = ("HTTP://%s/P/%s" % (host, payment.pay_code))[:47]
+                response = ok(
+                    {
+                        "action": "PAYMENT",
+                        "session_id": session.id,
+                        "compartment": comp.number,
+                        "unlock_ms": 0,
+                        "timeout_sec": 0,
+                        "display": "",
+                        "duration_min": duration_min,
+                        "fee": payment.amount,
+                        "qr": qr_url,
+                        "pay_timeout_sec": pay_timeout_sec,
+                    }
+                )
 
         # 7. Luu phan hoi, ke ca phan hoi loi
         log.response = json.loads(response.content)
