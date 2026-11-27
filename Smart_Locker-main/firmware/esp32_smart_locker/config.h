@@ -17,7 +17,7 @@
 #define DEVICE_TOKEN        "05af1eacdf664b9f26493caebbb90f6b"
 
 // Phiên bản Firmware
-#define FIRMWARE_VERSION    "1.0.3"
+#define FIRMWARE_VERSION    "1.1.0-tv2"
 
 // ==============================================================================
 // 2. CHỌN LOẠI MÀN HÌNH HIỂN THỊ (GME12864-49 là màn hình OLED 128x64 driver SSD1306)
@@ -78,5 +78,14 @@
 #define DEFAULT_DOOR_TIMEOUT_SEC 30      // Thời gian chờ đóng cửa tối đa (30 giây theo chuẩn Backend)
 #define HEARTBEAT_INTERVAL       5000    // Chu kỳ gửi Heartbeat & nhận lệnh mở từ Web Dashboard: 5 giây
 #define PAYMENT_POLL_MS          2000    // Chu kỳ hỏi kết quả thanh toán /payment/check: 2 giây
+
+// --- TV2: Bằng chứng cửa & thử nghiệm ---
+// false: Khi cảm biến hồng ngoại xác nhận đã lấy đồ ra (DA LAY DO RA!), đếm ngược 3s rồi tự động chốt đóng phiên,
+// không bị treo ở "Dong cua (0s)..." khi công tắc từ MC-38 trên cửa gỗ chưa khít nam châm.
+#define REQUIRE_DOOR_EVIDENCE    false
+
+// true: nhận lệnh giả lập qua Serial Monitor (CMD/UID/STATUS) để thử I4/reset khi chưa có Backend/RC522.
+// Đặt false khi triển khai thật.
+#define ENABLE_SERIAL_MOCK       true
 
 #endif // CONFIG_H

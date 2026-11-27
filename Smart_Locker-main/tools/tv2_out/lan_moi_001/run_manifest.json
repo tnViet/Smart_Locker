@@ -1,0 +1,17 @@
+{
+  "run_id": "TV2-20261127T042354Z",
+  "utc": "2026-11-27T04:23:54.981383+00:00",
+  "member": "TV2",
+  "evidence_type": "LOGIC_SIM (khong phai phan cung)",
+  "script_sha256": "4dc38950cb284991653d0913d681a0fe716bb749af281e144ff73821f6371ab7",
+  "seed": 20261127,
+  "python": "3.13.5",
+  "cases_run": 10,
+  "cases_pass": 10,
+  "cases_fail": 0,
+  "fuzz_run": 300,
+  "fuzz_pass": 300,
+  "fuzz_fail": 0,
+  "known_limit_ring_eviction_pulses_for_old_id": 2,
+  "command": "python tools/tv2_command_guard_sim.py --output Smart_Locker-main\\tools\\tv2_out\\lan_moi_001"
+}

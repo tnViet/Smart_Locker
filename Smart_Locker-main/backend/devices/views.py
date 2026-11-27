@@ -26,12 +26,16 @@ def pending_commands(device, now):
     for command in commands:
         last_unlock_at = command.compartment.last_unlock_at
         if last_unlock_at is None or last_unlock_at <= rest_limit:
+            # TV2/I4: gui kem han con lai va quyen de firmware tu choi lenh het han / khong co nguoi tao hop le
+            age = int((now - command.created_at).total_seconds())
             return [
                 {
                     "command_id": command.id,
                     "type": command.type,
                     "compartment": command.compartment.number,
                     "unlock_ms": command.unlock_ms,
+                    "expires_in_sec": max(0, settings.COMMAND_TTL_SEC - age),
+                    "authorized": command.created_by_id is not None,
                 }
             ]
     return []

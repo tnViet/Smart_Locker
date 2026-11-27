@@ -1,0 +1,11 @@
+case_id,description,expected_pulses,observed_pulses,expected_ack_done,observed_ack_done,boot_id_final,pulse_total_nvs,result,note,evidence_type
+B01_lap_sau_xung,Gui lap cung command_id sau khi xung xong,1,1,True,True,1,1,PASS,,LOGIC_SIM
+B02_lap_nhieu_lan,Gui lap 5 lan cung command_id,1,1,True,True,1,1,PASS,,LOGIC_SIM
+B03_het_han,expires_in_sec=0 -> khong tao xung,0,0,False,False,1,0,PASS,,LOGIC_SIM
+B04_thieu_quyen,authorized=false -> khong tao xung,0,0,False,False,1,0,PASS,,LOGIC_SIM
+B05_sai_ngan,compartment=3 -> khong tao xung,0,0,False,False,1,0,PASS,,LOGIC_SIM
+B06_reset_P0,Reset truoc khi ghi intent,1,1,True,True,2,1,PASS,crash tai P0_truoc_ghi_intent,LOGIC_SIM
+B07_reset_P1,"Reset sau intent, truoc xung (UNKNOWN)",<=1,0,False,False,2,0,PASS,crash tai P1_sau_intent_truoc_xung,LOGIC_SIM
+B08_reset_P2,Reset trong luc cap xung (UNKNOWN),<=1,1,False,False,2,0,PASS,crash tai P2_trong_xung,LOGIC_SIM
+B09_reset_P3,"Reset sau xung, truoc ghi PULSED (UNKNOWN)",<=1,1,False,False,2,0,PASS,crash tai P3_sau_xung_truoc_ghi_pulsed,LOGIC_SIM
+B10_reset_P4,"Reset sau ghi PULSED, truoc ACK",1,1,True,True,2,1,PASS,crash tai P4_sau_ghi_pulsed_truoc_ack,LOGIC_SIM

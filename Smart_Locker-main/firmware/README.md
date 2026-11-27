@@ -32,30 +32,26 @@ Khóa điện từ **LY-03** hoạt động theo nguyên lý cơ học - điện
 
 ---
 
-## 3. Sơ Đồ Đấu Nối Dây (Pinout Table)
+## 3. Sơ Đồ Đấu Nối Dây (Pinout THỰC DÙNG - khớp config.h)
 
-## 3. Sơ Đồ Đấu Nối Dây (Pinout Thực Tế Trên Mạch Của Bạn)
+> Nguồn sự thật duy nhất là esp32_smart_locker/config.h. Bảng dưới đồng bộ với config.h phiên bản 1.1.0-tv2.
+> Lưu ý: GPIO 34/35/36/39 của ESP32 chỉ là chân INPUT, không dùng cho I2C/relay.
 
-| Thiết bị | Chân trên linh kiện | Chân trên ESP32 | Giao tiếp / Chức năng |
+| Thiết bị | Chân trên linh kiện | Chân trên ESP32 | Ghi chú |
 | :--- | :--- | :--- | :--- |
-| **Màn hình OLED GME12864-49** | `VCC` / `GND` | `3.3V` / `GND` | Nguồn nuôi 3.3V (hoặc 5V) |
-| (I2C - Địa chỉ `0x3C`) | `SDA` | **GPIO 21** | I2C Data |
-| | `SCK` (`SCL`) | **GPIO 22** | I2C Clock |
-| **Cảm biến hồng ngoại 1** | `VCC` / `GND` | `3.3V` / `GND` | Nguồn nuôi 3.3V |
-| (Phát hiện đồ ngăn 1) | `OUT` (`DO`) | **GPIO 18** | Ngõ vào số (`0` = Có vật, `1` = Trống) |
-| **Cảm biến hồng ngoại 2** | `VCC` / `GND` | `3.3V` / `GND` | Nguồn nuôi 3.3V |
-| (Phát hiện đồ ngăn 2) | `OUT` (`DO`) | **GPIO 19** | Ngõ vào số (`0` = Có vật, `1` = Trống) |
-| **Đầu đọc thẻ RFID RC522** | `3.3V` / `GND` | `3.3V` / `GND` | **Bắt buộc 3.3V** (Không cắm 5V) |
-| (SPI tùy chỉnh) | `RST` | **GPIO 13** | Chân Reset phần cứng |
-| | `SDA` (`SS` / `CS`) | **GPIO 26** | Chân chọn chip SPI |
-| | `SCK` | **GPIO 27** | Xung nhịp SPI |
-| | `MOSI` | **GPIO 14** | Dữ liệu ESP32 → RC522 |
-| | `MISO` (`MI`) | **GPIO 12** | Dữ liệu RC522 → ESP32 |
-| | `IRQ` | *Bỏ trống* | Không sử dụng |
-| **Cảm biến cửa từ MC-38** | Ngăn 1 | **GPIO 32** (và GND) | Công tắc từ báo đóng/mở cửa ngăn 1 |
-| | Ngăn 2 | **GPIO 33** (và GND) | Công tắc từ báo đóng/mở cửa ngăn 2 |
-| **Module Relay 2 kênh (Khóa LY-03)**| Relay Ngăn 1 | **GPIO 4** *(hoặc chân mạch dùng)* | Kích xung 12V mở khóa LY-03 ngăn 1 |
-| | Relay Ngăn 2 | **GPIO 5** *(hoặc chân mạch dùng)* | Kích xung 12V mở khóa LY-03 ngăn 2 |
+| **OLED GME12864-49** (I2C 0x3C) | SDA | **GPIO 21** (I2C_SDA_PIN) | I2C Data |
+| | SCL | **GPIO 23** (I2C_SCL_PIN) | I2C Clock |
+| **IR LM393 ngăn 1** | OUT | **GPIO 18** | LOW = có vật |
+| **IR LM393 ngăn 2** | OUT | **GPIO 2** | LOW = có vật |
+| **MC-38 ngăn 1** | 1 dây | **GPIO 19** | tự nhận GND/3.3V (PULLUP + PULLDOWN) |
+| **MC-38 ngăn 2** | 1 dây | **GPIO 4** | như trên |
+| **Relay ngăn 1** (LY-03) | IN1 | **GPIO 32** | kích mức LOW (RELAY_ACTIVE_LEVEL) |
+| **Relay ngăn 2** (LY-03) | IN2 | **GPIO 33** | kích mức LOW |
+| **RFID RC522** | SDA/SS | **GPIO 13** | 3.3V bắt buộc |
+| | SCK | **GPIO 12** | |
+| | MOSI | **GPIO 14** | |
+| | MISO | **GPIO 27** | |
+| | RST | **GPIO 26** | |
 
 ---
 
@@ -64,8 +60,8 @@ Khóa điện từ **LY-03** hoạt động theo nguyên lý cơ học - điện
 #### A. Nối giữa ESP32 và Module Relay:
 - **VCC (Relay):** Nối chân `VIN (5V)` của ESP32 (hoặc nguồn 5V ngoài).
 - **GND (Relay):** Nối chân `GND` của ESP32.
-- **IN1 (Điều khiển Khóa ngăn 1):** Nối chân **GPIO 26** của ESP32.
-- **IN2 (Điều khiển Khóa ngăn 2):** Nối chân **GPIO 27** của ESP32.
+- **IN1 (Điều khiển Khóa ngăn 1):** Nối chân **GPIO 32** của ESP32 (khớp LOCK_PIN_COMP_1).
+- **IN2 (Điều khiển Khóa ngăn 2):** Nối chân **GPIO 33** của ESP32 (khớp LOCK_PIN_COMP_2).
 
 #### B. Sơ đồ mạch điện 12V cấp cho Khóa LY-03 qua tiếp điểm Relay:
 Mỗi kênh Relay có 3 cọc tiếp điểm: **COM** (Chân chung), **NO** (Thường mở), **NC** (Thường đóng).
@@ -172,3 +168,59 @@ Truy cập giao diện Web Dashboard hoặc dùng lệnh Django Shell để thê
    - Quét lại đúng thẻ đó -> Backend tính thời gian gửi và cước phí (nếu có).
    - Nếu miễn phí (hoặc đã trả tiền): Khóa ngăn tương ứng tự bung mở trong `800ms`.
    - Khách lấy đồ ra ngoài -> Cảm biến hồng ngoại báo trống (`has_item = false`) -> Đóng cửa -> Ngăn trở về trạng thái `FREE`.
+
+
+---
+
+## 8. TV2 – Build, chống mở lặp (I4), reset và command trace
+
+### 8.1 Môi trường biên dịch (ghi để tái lập)
+| Mục | Giá trị |
+| :--- | :--- |
+| Board | ESP32 Dev Module (ESP32 DevKit V1) |
+| Công cụ | Arduino IDE 2.x + *esp32 by Espressif Systems* (ghi phiên bản thực dùng vào build log) |
+| Thư viện | MFRC522, ArduinoJson (6.x hoặc 7.x), Adafruit SSD1306, Adafruit GFX |
+| Firmware | `FIRMWARE_VERSION = "1.1.0-tv2"` trong `config.h` |
+| Build | Arduino IDE → *Verify*; hoặc `arduino-cli compile --fqbn esp32:esp32:esp32 firmware/esp32_smart_locker` |
+
+> **Trạng thái:** máy soạn mã không có arduino-cli/g++ nên **chưa có build log**. Chưa ghi nhận "build thành công".
+> Người nạp phải lưu log Verify vào `firmware/build_logs/` và ghi phiên bản core/thư viện.
+
+### 8.2 Cơ chế I4 (2 pha, lưu NVS namespace `locker`)
+| Khóa NVS | Ý nghĩa |
+| :--- | :--- |
+| `boot_id` | tăng 1 sau mỗi lần khởi động |
+| `cring` / `cidx` | vòng 8 `command_id` gần nhất (chống lặp) |
+| `clast`, `ccomp`, `cphase` | lệnh gần nhất, ngăn, pha (0 NONE, 1 INTENT, 2 PULSED) |
+| `cpulses` | tổng số xung relay đã cấp (bền vững) |
+
+Thứ tự trong `triggerUnlock()`: kiểm tra trùng → **ghi INTENT** → relay ON → relay OFF (tự ngắt) → **ghi PULSED** → gửi ACK.
+Nếu reset khi phase = INTENT: firmware ghi `UNKNOWN_AFTER_RESET`, **không tự mở lại**, **không ACK DONE** (`RECONCILE_REQUIRED`).
+`executePendingCommands()` từ chối lệnh `authorized=false`, `expires_in_sec <= 0`, ngăn không hợp lệ.
+Backend gửi kèm `expires_in_sec` và `authorized` trong `pending_commands` (`backend/devices/views.py`).
+
+### 8.3 Command trace (Serial 115200)
+Mỗi dòng: `[TRACE],ms,boot_id,command_id,compartment,event,pulse_total,detail`.
+Sự kiện: `BOOT, CMD_ACCEPTED, PULSE_START, PULSE_END, ACK_SENT, DUP_NO_PULSE, REJECT_EXPIRED, REJECT_UNAUTHORIZED, REJECT_BAD_COMPARTMENT, UNKNOWN_AFTER_RESET, RECONCILE_REQUIRED, DOOR_OPENED_EVIDENCE, SUPPORT_REVIEW`.
+
+### 8.4 Thử khi chưa có Backend/RC522 (`ENABLE_SERIAL_MOCK = true`)
+Gõ trong Serial Monitor (kết thúc bằng Enter):
+```
+STATUS
+CMD <command_id> <ngan> <unlock_ms> <expires_in_sec> <authorized 0|1>
+UID <8 ky tu hex>
+```
+Ví dụ gửi lặp: `CMD 5001 1 800 300 1` hai lần → chỉ **một** xung (`DUP_NO_PULSE` ở lần hai).
+Thử reset: gửi `CMD`, nhấn nút EN/RESET ở các thời điểm trước/trong/sau xung, rồi gửi lại cùng `command_id` và lưu trace.
+
+### 8.5 Bằng chứng cửa (TV2-C)
+- ACK lệnh chỉ gửi **sau khi relay ngắt**, không phải bằng chứng cửa mở.
+- `DOOR_OPENED` chỉ gửi khi MC-38 thực sự báo cửa mở.
+- Hết hạn chờ mà không có tín hiệu cửa (`REQUIRE_DOOR_EVIDENCE = true`): gửi `DOOR_TIMEOUT`, OLED hiện `SUPPORT_REVIEW`, giữ phiên, **không thu lại phí**.
+- Mở cửa muộn sau đó vẫn được `monitorSensors()` báo `DOOR_OPENED`.
+
+### 8.6 Mô phỏng logic (không phải phần cứng)
+```
+python tools/tv2_command_guard_sim.py --output tools/tv2_out/lan_moi_002
+```
+Sinh `tv2_command_cases.csv`, `tv2_command_trace.csv`, `tv2_fuzz.csv`, `run_manifest.json`. Đây là `LOGIC_SIM`: không thay thế phép thử reset trên board.

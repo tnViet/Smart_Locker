@@ -35,6 +35,12 @@ String   compStatus[3]      = {"FREE", "FREE", "FREE"};
 bool     lastDoorClosed[3]  = {true, true, true};
 bool     lastHasItem[3]     = {false, false, false};
 
+// ---- TV2: Bang chung lenh mo (I4) ----
+uint32_t g_bootId        = 0;   // Tang 1 sau moi lan khoi dong, luu trong NVS (dung cho command trace)
+uint32_t g_pulseTotal    = 0;   // Tong so xung relay da cap (ben vung qua reset)
+uint32_t g_ackCmdId      = 0;   // command_id dang cho gui ACK SAU KHI xung relay ket thuc
+uint32_t g_unknownCmdId  = 0;   // command_id co y dinh xung nhung khong ro ket qua sau reset (can doi soat)
+
 // ==============================================================================
 // CẤU TRÚC BẢN GHI NVS 16-BYTE (ĐỒNG BỘ VỚI BACKEND)
 // ==============================================================================
@@ -530,26 +536,20 @@ bool checkHasItem(int compartment) {
   return (val == IR_DETECTED_LEVEL);
 }
 
-// Đọc Reed Switch MC-38 (tự động nhận diện dù dây thứ 2 nối vào GND hay 3.3V)
+// Đọc cảm biến cửa từ MC-38 (INPUT_PULLUP: LOW khi cửa đóng / nam châm gần, HIGH khi cửa mở / nam châm xa)
 bool readRawDoorClosed(int pin) {
   pinMode(pin, INPUT_PULLUP);
-  delayMicroseconds(80);
-  int vUp = digitalRead(pin);
-
-  pinMode(pin, INPUT_PULLDOWN);
-  delayMicroseconds(80);
-  int vDown = digitalRead(pin);
-
-  pinMode(pin, INPUT_PULLUP);
-  return (vUp == vDown);
+  return (digitalRead(pin) == DOOR_CLOSED_LEVEL);
 }
 
 bool checkDoorClosed(int compartment) {
   int pin = (compartment == 1) ? DOOR_PIN_COMP_1 : DOOR_PIN_COMP_2;
   bool s1 = readRawDoorClosed(pin);
-  delay(20);
+  delay(10);
   bool s2 = readRawDoorClosed(pin);
-  return (s1 == s2) ? s1 : s2;
+  if (s1 == s2) return s1;
+  delay(10);
+  return readRawDoorClosed(pin);
 }
 
 void setupHardware() {
@@ -577,44 +577,115 @@ void setupHardware() {
 
 // Bất biến I4 (Bảng II trong Báo cáo):
 // command_id lặp không tạo xung relay thứ hai (lưu bền vững trong NVS qua các lần reset).
-bool isDuplicateCommandId(uint32_t cmdId) {
-  if (cmdId == 0) return false;
-  preferences.begin("locker", true);
-  uint32_t lastCmd = preferences.getUInt("last_cmd_id", 0);
-  preferences.end();
-  return (cmdId == lastCmd);
+// ------------------------------------------------------------------------------
+// TV2-B: CHỐNG MỞ LẶP & GIỮ TRẠNG THÁI QUA RESET (Bất biến I4) - ghi 2 pha vào NVS
+//   Pha INTENT : ghi command_id vào vòng 8 phần tử TRƯỚC khi cấp xung relay.
+//   Pha PULSED : ghi sau khi relay đã ngắt; tăng bộ đếm xung bền vững.
+// Khởi động lại khi phase == INTENT => KHÔNG biết xung đã chạy hay chưa (UNKNOWN):
+//   firmware KHÔNG tự cấp xung lại, KHÔNG gửi ACK DONE, chuyển đối soát (RECONCILE_REQUIRED).
+// Giới hạn: NVS không có giao dịch nguyên tử xuyên "ghi flash" và "cấp xung"; mất nguồn giữa
+// hai bước này luôn để lại trạng thái không xác định (xem báo cáo TV2).
+// ------------------------------------------------------------------------------
+#define CMD_RING_SIZE 8
+enum CmdPhase : uint8_t { CMD_NONE = 0, CMD_INTENT = 1, CMD_PULSED = 2 };
+
+void sendCommandAck(int commandId, const char* result);   // khai báo trước (định nghĩa ở mục 6)
+
+// Dòng trace CSV: [TRACE],ms,boot_id,command_id,compartment,event,pulse_total,detail
+void traceCmd(uint32_t cmdId, int comp, const char* ev, const char* detail = "") {
+  Serial.printf("[TRACE],%lu,%u,%u,%d,%s,%u,%s\n", millis(), g_bootId, cmdId, comp, ev, g_pulseTotal, detail);
 }
 
-void recordExecutedCommandId(uint32_t cmdId) {
-  if (cmdId == 0) return;
-  preferences.begin("locker", false);
-  preferences.putUInt("last_cmd_id", cmdId);
+bool isDuplicateCommandId(uint32_t cmdId) {
+  if (cmdId == 0) return false;
+  uint32_t ring[CMD_RING_SIZE] = {0};
+  preferences.begin("locker", true);
+  preferences.getBytes("cring", ring, sizeof(ring));
   preferences.end();
+  for (int i = 0; i < CMD_RING_SIZE; i++) {
+    if (ring[i] == cmdId) return true;
+  }
+  return false;
+}
+
+void recordCommandIntent(uint32_t cmdId, int comp) {
+  uint32_t ring[CMD_RING_SIZE] = {0};
+  preferences.begin("locker", false);
+  preferences.getBytes("cring", ring, sizeof(ring));
+  uint8_t idx = preferences.getUChar("cidx", 0) % CMD_RING_SIZE;
+  ring[idx] = cmdId;
+  preferences.putBytes("cring", ring, sizeof(ring));
+  preferences.putUChar("cidx", (idx + 1) % CMD_RING_SIZE);
+  preferences.putUInt("clast", cmdId);
+  preferences.putUChar("ccomp", (uint8_t)comp);
+  preferences.putUChar("cphase", CMD_INTENT);
+  preferences.end();
+}
+
+void recordCommandPulsed() {
+  g_pulseTotal++;
+  preferences.begin("locker", false);
+  preferences.putUInt("cpulses", g_pulseTotal);
+  preferences.putUChar("cphase", CMD_PULSED);
+  preferences.end();
+}
+
+// Gọi 1 lần khi khởi động: tăng boot_id, khôi phục bộ đếm xung, phát hiện lệnh UNKNOWN sau reset
+void bootGuardInit() {
+  preferences.begin("locker", false);
+  g_bootId     = preferences.getUInt("boot_id", 0) + 1;
+  preferences.putUInt("boot_id", g_bootId);
+  g_pulseTotal = preferences.getUInt("cpulses", 0);
+  uint8_t  phase = preferences.getUChar("cphase", CMD_NONE);
+  uint32_t last  = preferences.getUInt("clast", 0);
+  uint8_t  comp  = preferences.getUChar("ccomp", 0);
+  preferences.end();
+
+  traceCmd(0, 0, "BOOT", FIRMWARE_VERSION);
+  if (phase == CMD_INTENT && last != 0) {
+    g_unknownCmdId = last;
+    traceCmd(last, comp, "UNKNOWN_AFTER_RESET", "intent_ghi_nhung_khong_ro_xung -> RECONCILE_REQUIRED, khong tu mo lai");
+  }
 }
 
 // Cấp điện 12V trong khoảng ngắn (unlockMs = 800ms) để chốt LY-03 thụt vào mở cửa,
 // sau đó tự động ngắt điện ngay để lò xo đẩy chốt ra sẵn sàng khóa lại khi đóng cửa.
-// Tuân thủ Bất biến I4: Kiểm tra command_id chống kích xung relay lặp lần thứ hai.
+// Tuân thủ Bất biến I4: command_id lặp (trước/trong/sau xung, kể cả sau reset) KHÔNG tạo xung thứ hai.
+// ACK lệnh chỉ gửi SAU KHI relay đã ngắt (g_ackCmdId) và KHÔNG phải bằng chứng cửa đã mở.
 bool triggerUnlock(int compartment, unsigned int unlockMs, uint32_t commandId = 0) {
-  if (compartment != 1 && compartment != 2) return false;
+  if (compartment != 1 && compartment != 2) {
+    traceCmd(commandId, compartment, "REJECT_BAD_COMPARTMENT");
+    return false;
+  }
 
   if (commandId > 0 && isDuplicateCommandId(commandId)) {
-    Serial.printf("[INVARIANT I4] Tu choi xung relay thu 2 cho command_id=%u (chong lap an toan)\n", commandId);
+    traceCmd(commandId, compartment, "DUP_NO_PULSE", "I4: tu choi xung thu 2");
     return false;
   }
   if (commandId > 0) {
-    recordExecutedCommandId(commandId);
+    recordCommandIntent(commandId, compartment);   // GHI TRƯỚC khi cấp xung
   }
 
   int pin = (compartment == 1) ? LOCK_PIN_COMP_1 : LOCK_PIN_COMP_2;
   if (unlockMs < 300) unlockMs = DEFAULT_UNLOCK_MS;
   if (unlockMs > MAX_UNLOCK_MS) unlockMs = MAX_UNLOCK_MS;
 
-  Serial.printf("[LOCK LY-03] Mo khoa Ngan %d (%u ms, cmd_id=%u)\n", compartment, unlockMs, commandId);
+  traceCmd(commandId, compartment, "PULSE_START", String(unlockMs).c_str());
   digitalWrite(pin, RELAY_ACTIVE_LEVEL);
   delay(unlockMs);
-  digitalWrite(pin, RELAY_INACTIVE_LEVEL);
-  Serial.printf("[LOCK LY-03] Da ngat dien Ngan %d (chot tu tho ra nho lo xo)\n", compartment);
+  digitalWrite(pin, RELAY_INACTIVE_LEVEL);   // Tự ngắt: chốt LY-03 trả về nhờ lò xo
+  if (commandId > 0) {
+    recordCommandPulsed();
+  } else {
+    g_pulseTotal++;
+  }
+  traceCmd(commandId, compartment, "PULSE_END");
+
+  if (commandId > 0 && commandId == g_ackCmdId) {
+    sendCommandAck((int)commandId, "DONE");
+    g_ackCmdId = 0;
+    traceCmd(commandId, compartment, "ACK_SENT", "ACK_relay_khong_phai_bang_chung_cua");
+  }
   return true;
 }
 
@@ -873,84 +944,189 @@ void sendCommandAck(int commandId, const char* result) {
 // 2. Người dùng để đồ -> Cảm biến hồng ngoại xác nhận CÓ ĐỒ (ITEM_IN)
 // 3. Người dùng đóng cửa (MC-38 đóng, hoặc tự động khóa sau 6s khi đã xác nhận có đồ)
 // 4. Báo DOOR_CLOSED (has_item = true) -> Bắt đầu tính thời gian gửi đồ!
+// Quy trình GỬI ĐỒ (DEPOSIT) - KIỂM TRA NGHIÊM NGẶT TRẠNG THÁI CỬA ĐÓNG / CỬA MỞ:
+// 1. Sau khi mở chốt khóa: Người dùng phải MỞ CỬA (curDoor == false) trong vòng 6 giây.
+//    - Nếu cửa vẫn ĐÓNG (curDoor == true) quá 6 giây, hoặc cảm biến IR báo có đồ trong khi cửa vẫn ĐÓNG (!doorWasOpened):
+//      -> Báo LỖI & RESET phiên ngay lập tức (không đếm tiếp thời gian để đồ, không tính giờ gửi đồ!).
+// 2. Sau khi đã MỞ CỬA (doorWasOpened == true):
+//    - Nếu cửa bị ĐÓNG LẠI (curDoor == true) khi CHƯA BỎ ĐỒ (curItem == false):
+//      -> Báo LỖI "CUA BI DONG!" & RESET phiên về FREE ngay lập tức!
+//    - Nếu đã bỏ đồ vào khi cửa đang mở (itemPlacedWhileOpen = true) nhưng CỬA VẪN ĐANG MỞ (curDoor == false):
+//      -> Nhắc "CUA VAN DANG MO! Moi DONG CUA!", không tự khóa khi cửa đang mở.
+//    - Chỉ khi ĐÃ MỞ CỬA -> BỎ ĐỒ KHI CỬA MỞ -> ĐÓNG CỬA LẠI (curDoor == true && curItem == true):
+//      -> Chốt khóa thành công, báo DOOR_CLOSED (has_item = true) và BẮT ĐẦU TÍNH GIỜ!
 void runDepositFlow(int compartment, uint32_t sessionId, unsigned int unlockMs, unsigned int doorTimeoutSec, uint32_t commandId = 0) {
   activeSessionId[compartment] = sessionId;
 
   char title[24];
   snprintf(title, sizeof(title), "GUI DO - NGAN SO %d", compartment);
-  showStepScreen(title, "1. Dang mo khoa...", "Chot LY-03 thut vao", "Moi mo cua bo do!");
+  showStepScreen(title, "1. Dang mo khoa...", "Chot LY-03 thut vao", "Moi mo cua ngay!");
 
   // Kích xung 12V mở khóa LY-03 theo command_id duy nhất (Bất biến I4) rồi ngắt điện ngay
-  triggerUnlock(compartment, unlockMs, commandId);
+  if (!triggerUnlock(compartment, unlockMs, commandId)) {
+    showStepScreen(title, "Lenh mo bi tu choi", "(command_id lap/loi)", "Quet lai the sau");
+    delay(2000);
+    return;
+  }
 
-  // Báo cửa mở lên Backend (chỉ đọc cảm biến đúng của ngăn đang thao tác)
+  bool doorNow = checkDoorClosed(compartment);
   bool itemNow = checkHasItem(compartment);
-  lastDoorClosed[compartment] = false;
+  lastDoorClosed[compartment] = doorNow;
   lastHasItem[compartment]    = itemNow;
-  sendHardwareEvent("DOOR_OPENED", sessionId, compartment, itemNow);
 
-  unsigned long startTime     = millis();
-  unsigned long itemPutMillis = itemNow ? millis() : 0;
-  bool doorWasOpenedByReed    = !checkDoorClosed(compartment);
+  bool doorWasOpened       = !doorNow;
+  bool doorOpenEventSent   = false;
+  bool itemPlacedWhileOpen = (!doorNow && itemNow);
+  bool depositSuccess      = false;
+  const char* errorLine1   = "LOI: CUA BI DONG!";
+  const char* errorLine2   = "Chua bo do -> Reset";
+
+  if (doorWasOpened) {
+    sendHardwareEvent("DOOR_OPENED", sessionId, compartment, itemNow);
+    doorOpenEventSent = true;
+    traceCmd(commandId, compartment, "DOOR_OPENED_EVIDENCE", "MC-38");
+  }
+
+  unsigned long startTime            = millis();
+  unsigned long closedWithItemMillis = 0;
+  unsigned long closedEmptyMillis    = 0;
+  const unsigned int OPEN_DOOR_LIMIT_SEC = 6; // Phải mở cửa trong 6 giây đầu, nếu cửa đóng suốt 6s sẽ báo lỗi & reset
 
   while ((millis() - startTime) < (unsigned long)doorTimeoutSec * 1000) {
-    bool curItem = checkHasItem(compartment);
     bool curDoor = checkDoorClosed(compartment);
+    bool curItem = checkHasItem(compartment);
 
-    if (!curDoor) {
-      doorWasOpenedByReed = true;
-    }
-
-    // Cập nhật khi cảm biến hồng ngoại phát hiện người dùng bỏ đồ vào / lấy ra
-    if (curItem != lastHasItem[compartment]) {
-      lastHasItem[compartment] = curItem;
-      sendHardwareEvent(curItem ? "ITEM_IN" : "ITEM_OUT", sessionId, compartment, curItem);
-      if (curItem) {
-        itemPutMillis = millis();
-      } else {
-        itemPutMillis = 0;
+    // 1. Theo dõi sự kiện cửa mở / đóng từ MC-38
+    if (curDoor != lastDoorClosed[compartment]) {
+      lastDoorClosed[compartment] = curDoor;
+      if (!curDoor) {
+        doorWasOpened = true;
+        if (!doorOpenEventSent) {
+          sendHardwareEvent("DOOR_OPENED", sessionId, compartment, curItem);
+          doorOpenEventSent = true;
+          traceCmd(commandId, compartment, "DOOR_OPENED_EVIDENCE", "MC-38");
+        }
       }
     }
 
+    // 2. Theo dõi cảm biến hồng ngoại IR
+    if (curItem != lastHasItem[compartment]) {
+      lastHasItem[compartment] = curItem;
+      if (doorOpenEventSent) {
+        sendHardwareEvent(curItem ? "ITEM_IN" : "ITEM_OUT", sessionId, compartment, curItem);
+      }
+    }
+
+    // Cập nhật cờ: Đồ chỉ hợp lệ khi được đặt vào lúc CỬA ĐANG MỞ (!curDoor)
+    if (!curDoor && curItem) {
+      itemPlacedWhileOpen = true;
+    }
     if (!curItem) {
-      int remain = doorTimeoutSec - (int)((millis() - startTime) / 1000);
-      char line3[24];
-      snprintf(line3, sizeof(line3), "Cho bo do... (%ds)", remain > 0 ? remain : 0);
-      showStepScreen(title, "2. Moi de do vao tu", "Cam bien: CHUA CO DO", line3);
-    } else {
-      // Đã xác nhận có đồ trong ngăn!
-      // Nếu người dùng đã mở và đóng cửa MC-38, hoặc sau 4s xác nhận có đồ ổn định -> Chốt khóa tủ!
-      unsigned long heldSec = (millis() - itemPutMillis) / 1000;
-      if ((doorWasOpenedByReed && curDoor && heldSec >= 1) || (heldSec >= 4)) {
+      itemPlacedWhileOpen = false;
+    }
+
+    unsigned long elapsedSec = (millis() - startTime) / 1000;
+    int remain = doorTimeoutSec - (int)elapsedSec;
+    if (remain < 0) remain = 0;
+
+    // TRƯỜNG HỢP A: CỬA CHƯA HỀ ĐƯỢC MỞ RA (!doorWasOpened, tức curDoor vẫn là ĐÓNG)
+    if (!doorWasOpened) {
+      // Nếu cửa đang đóng mà cảm biến IR lại báo có đồ -> LỖI, RESET NGAY!
+      if (curItem) {
+        errorLine1 = "LOI: CUA DANG DONG!";
+        errorLine2 = "Cam bien IR -> Reset";
+        depositSuccess = false;
+        break;
+      }
+      // Nếu quá 6 giây mà người dùng không mở cửa (cửa vẫn đóng) -> LỖI, RESET NGAY!
+      if (elapsedSec >= OPEN_DOOR_LIMIT_SEC) {
+        errorLine1 = "LOI: CUA VAN DONG!";
+        errorLine2 = "Khong mo cua -> Reset";
+        depositSuccess = false;
         break;
       }
       char line3[24];
-      snprintf(line3, sizeof(line3), "Dong cua (tu khoa %lus)", 4 - heldSec);
-      showStepScreen(title, "2. XAC NHAN CO DO!", "3. Moi dong cua lai", line3);
+      snprintf(line3, sizeof(line3), "Mo cua trong %lus...", OPEN_DOOR_LIMIT_SEC - elapsedSec);
+      showStepScreen(title, "1. Chot khoa da mo!", "Moi MO CUA TU ngay", line3);
+      delay(120);
+      continue;
     }
 
-    delay(150);
+    // TRƯỜNG HỢP B: CỬA ĐÃ ĐƯỢC MỞ RA (doorWasOpened == true)
+    if (curDoor) {
+      // Hiện tại CỬA ĐÃ BỊ ĐÓNG LẠI (curDoor == true):
+      if (itemPlacedWhileOpen && curItem) {
+        // Hợp lệ: Đã bỏ đồ lúc cửa mở và hiện tại đã đóng cửa lại
+        if (closedWithItemMillis == 0) closedWithItemMillis = millis();
+        if (millis() - closedWithItemMillis >= 800) {
+          depositSuccess = true;
+          break;
+        }
+        showStepScreen(title, "2. XAC NHAN CO DO!", "3. Cua DA DONG!", "Dang chot khoa...");
+      } else {
+        // LỖI: Đang gửi đồ mà cửa bị đóng lại khi chưa có đồ (hoặc bỏ đồ lúc cửa đã đóng) -> RESET NGAY!
+        if (closedEmptyMillis == 0) closedEmptyMillis = millis();
+        if (millis() - closedEmptyMillis >= 600) {
+          errorLine1 = "LOI: CUA BI DONG!";
+          errorLine2 = "Chua bo do -> Reset";
+          depositSuccess = false;
+          break;
+        }
+        showStepScreen(title, "LOI: CUA BI DONG!", "Chua co do trong tu", "Dang reset phien...");
+      }
+    } else {
+      // Hiện tại CỬA ĐANG MỞ (curDoor == false):
+      closedWithItemMillis = 0;
+      closedEmptyMillis    = 0;
+      if (!curItem) {
+        char line3[24];
+        snprintf(line3, sizeof(line3), "Cua: MO | Cho (%ds)", remain);
+        showStepScreen(title, "2. Cua da MO!", "Moi bo do vao ngan", line3);
+      } else {
+        // Đã bỏ đồ vào nhưng cửa vẫn đang mở -> Chờ đóng cửa, KHÔNG tự chốt!
+        char line3[24];
+        snprintf(line3, sizeof(line3), "Moi DONG CUA! (%ds)", remain);
+        showStepScreen(title, "2. XAC NHAN CO DO!", "CUA VAN DANG MO!", line3);
+      }
+    }
+
+    delay(120);
   }
 
-  bool finalHasItem = checkHasItem(compartment);
-  lastDoorClosed[compartment] = checkDoorClosed(compartment);
-  lastHasItem[compartment]    = finalHasItem;
+  // Nếu hết 30s mà vẫn chưa hoàn tất (ví dụ quên đóng cửa) -> Báo lỗi & Reset phiên!
+  if (!depositSuccess && !checkDoorClosed(compartment)) {
+    errorLine1 = "LOI: QUEN DONG CUA!";
+    errorLine2 = "Qua han -> Reset!";
+  }
 
-  // Chốt sự kiện đóng & khóa tủ lên Backend
-  sendHardwareEvent("DOOR_CLOSED", sessionId, compartment, finalHasItem);
+  if (!doorOpenEventSent) {
+    sendHardwareEvent("DOOR_OPENED", sessionId, compartment, false);
+  }
 
-  if (finalHasItem) {
+  if (depositSuccess) {
+    lastDoorClosed[compartment] = true;
+    lastHasItem[compartment]    = true;
+    sendHardwareEvent("DOOR_CLOSED", sessionId, compartment, true);
     compStatus[compartment] = "OCCUPIED";
-    showStepScreen(title, "DA DONG & KHOA TU!", "Cam bien: CO DO", "Bat dau tinh gio!");
+    showStepScreen(title, "DA DONG & KHOA TU!", "Cua: DONG | CO DO", "Bat dau tinh gio!");
   } else {
+    // Mọi trường hợp lỗi (cửa bị đóng khi chưa bỏ đồ, không mở cửa, hoặc quá hạn) -> HỦY & RESET VỀ FREE!
+    lastDoorClosed[compartment]  = checkDoorClosed(compartment);
+    lastHasItem[compartment]     = checkHasItem(compartment);
+    sendHardwareEvent("DOOR_CLOSED", sessionId, compartment, false);
     activeSessionId[compartment] = 0;
     compStatus[compartment]      = "FREE";
-    showStepScreen(title, "Khong co do!", "Da huy phien gui", "Ngan tro ve TRONG");
+    showStepScreen(title, errorLine1, errorLine2, "Ngan da RESET -> FREE");
   }
   delay(2500);
 }
 
 // Quy trình LẤY ĐỒ (SAU KHI ĐÃ XÁC NHẬN THANH TOÁN QR HOẶC TIỀN MẶT):
+// 1. Mở chốt khóa LY-03 -> Người dùng phải MỞ CỬA trong 6 giây đầu.
+//    - Nếu cửa vẫn ĐÓNG quá 6 giây hoặc mở cửa rồi đóng lại mà vẫn còn đồ -> Báo lỗi & giữ phiên để quét lại thẻ mở.
+// 2. Khi cửa đang MỞ và đã lấy đồ ra (!curItem):
+//    - Nếu cửa vẫn MỞ (!curDoor) -> Nhắc "Cua MO -> Moi DONG!", không tự đóng phiên khi cửa đang mở.
+//    - Khi đã lấy đồ ra VÀ đóng cửa lại (curDoor == true) -> Báo DOOR_CLOSED (has_item = false) -> Giải phóng ngăn về FREE.
 void runPickupFlow(int compartment, uint32_t sessionId, int durationMin, int fee, unsigned int unlockMs, unsigned int doorTimeoutSec, uint32_t commandId = 0) {
   char title[24];
   snprintf(title, sizeof(title), "LAY DO - NGAN SO %d", compartment);
@@ -960,82 +1136,159 @@ void runPickupFlow(int compartment, uint32_t sessionId, int durationMin, int fee
   showStepScreen(title, feeLine, "Da xac nhan thanh toan", "Dang mo khoa lay do...");
 
   // Kích xung 12V mở khóa LY-03 theo command_id duy nhất (Bất biến I4) rồi ngắt điện ngay
-  triggerUnlock(compartment, unlockMs, commandId);
+  if (!triggerUnlock(compartment, unlockMs, commandId)) {
+    showStepScreen(title, "Lenh mo bi tu choi", "(command_id lap/loi)", "Khong cap xung relay");
+    delay(2000);
+    return;
+  }
 
   bool itemNow = checkHasItem(compartment);
-  lastDoorClosed[compartment] = false;
+  bool doorNow = checkDoorClosed(compartment);
+  lastDoorClosed[compartment] = doorNow;
   lastHasItem[compartment]    = itemNow;
-  sendHardwareEvent("DOOR_OPENED", sessionId, compartment, itemNow);
 
-  unsigned long startTime       = millis();
-  unsigned long itemTakenMillis = !itemNow ? millis() : 0;
-  bool doorWasOpenedByReed      = !checkDoorClosed(compartment);
+  bool doorWasOpened     = !doorNow;
+  bool doorOpenEventSent = false;
+  if (doorWasOpened) {
+    sendHardwareEvent("DOOR_OPENED", sessionId, compartment, itemNow);
+    doorOpenEventSent = true;
+    traceCmd(commandId, compartment, "DOOR_OPENED_EVIDENCE", "MC-38");
+  }
+
+  unsigned long startTime             = millis();
+  unsigned long closedAfterTakeMillis = 0;
+  unsigned long closedStillItemMillis = 0;
+  const unsigned int OPEN_DOOR_LIMIT_SEC = 6;
+  bool pickupDone = false;
 
   while ((millis() - startTime) < (unsigned long)doorTimeoutSec * 1000) {
     bool curItem = checkHasItem(compartment);
     bool curDoor = checkDoorClosed(compartment);
 
-    if (!curDoor) {
-      doorWasOpenedByReed = true;
+    if (curDoor != lastDoorClosed[compartment]) {
+      lastDoorClosed[compartment] = curDoor;
+      if (!curDoor) {
+        doorWasOpened = true;
+        if (!doorOpenEventSent) {
+          sendHardwareEvent("DOOR_OPENED", sessionId, compartment, curItem);
+          doorOpenEventSent = true;
+          traceCmd(commandId, compartment, "DOOR_OPENED_EVIDENCE", "MC-38");
+        }
+      }
     }
 
     if (curItem != lastHasItem[compartment]) {
       lastHasItem[compartment] = curItem;
-      sendHardwareEvent(curItem ? "ITEM_IN" : "ITEM_OUT", sessionId, compartment, curItem);
-      if (!curItem) {
-        itemTakenMillis = millis();
-      } else {
-        itemTakenMillis = 0;
+      if (doorOpenEventSent) {
+        sendHardwareEvent(curItem ? "ITEM_IN" : "ITEM_OUT", sessionId, compartment, curItem);
       }
     }
 
-    if (curItem) {
-      showStepScreen(title, feeLine, "Moi lay do ra ngoai", "Sau do dong cua tu");
-    } else {
-      unsigned long emptySec = (millis() - itemTakenMillis) / 1000;
-      if ((doorWasOpenedByReed && curDoor && emptySec >= 1) || (emptySec >= 3)) {
+    unsigned long elapsedSec = (millis() - startTime) / 1000;
+
+    if (!doorWasOpened) {
+      if (elapsedSec >= OPEN_DOOR_LIMIT_SEC) {
+        // Quá 6 giây không mở cửa (cửa vẫn đóng) -> Báo lỗi & thoát để quét thẻ mở lại
         break;
       }
       char line3[24];
-      snprintf(line3, sizeof(line3), "Dong cua (%lus)...", 3 - emptySec);
-      showStepScreen(title, feeLine, "DA LAY DO RA!", line3);
+      snprintf(line3, sizeof(line3), "Mo cua trong %lus...", OPEN_DOOR_LIMIT_SEC - elapsedSec);
+      showStepScreen(title, feeLine, "1. Moi MO CUA lay do", line3);
+      delay(120);
+      continue;
     }
 
-    delay(150);
+    if (curItem) {
+      closedAfterTakeMillis = 0;
+      if (curDoor) {
+        // Đã mở cửa nhưng đóng cửa lại khi VẪN CÒN ĐỒ trong tủ -> Báo lỗi đóng cửa sớm & thoát ngay
+        if (closedStillItemMillis == 0) closedStillItemMillis = millis();
+        if (millis() - closedStillItemMillis >= 800) {
+          break;
+        }
+        showStepScreen(title, "CUA DONG (CON DO)!", "Chua lay do ra!", "Dang khoa lai...");
+      } else {
+        closedStillItemMillis = 0;
+        showStepScreen(title, feeLine, "Cua MO - Moi lay do", "Sau do dong cua tu");
+      }
+    } else {
+      closedStillItemMillis = 0;
+      if (!curDoor) {
+        // Đã lấy đồ ra nhưng cửa vẫn đang mở -> Chờ đóng cửa!
+        closedAfterTakeMillis = 0;
+        showStepScreen(title, feeLine, "DA LAY DO RA!", "Cua MO -> Moi DONG!");
+      } else {
+        // Đã lấy đồ ra VÀ cửa đã đóng lại (curDoor == true)
+        if (closedAfterTakeMillis == 0) closedAfterTakeMillis = millis();
+        if (millis() - closedAfterTakeMillis >= 800) {
+          pickupDone = true;
+          break;
+        }
+        showStepScreen(title, feeLine, "DA LAY DO RA!", "Cua DA DONG! (1s)...");
+      }
+    }
+
+    delay(120);
   }
 
-  bool finalHasItem = checkHasItem(compartment);
-  lastDoorClosed[compartment] = checkDoorClosed(compartment);
-  lastHasItem[compartment]    = finalHasItem;
+  if (!doorOpenEventSent) {
+    sendHardwareEvent("DOOR_OPENED", sessionId, compartment, checkHasItem(compartment));
+  }
 
-  sendHardwareEvent("DOOR_CLOSED", sessionId, compartment, finalHasItem);
-
-  if (!finalHasItem) {
+  if (pickupDone) {
+    lastDoorClosed[compartment]  = true;
+    lastHasItem[compartment]     = false;
+    sendHardwareEvent("DOOR_CLOSED", sessionId, compartment, false);
     activeSessionId[compartment] = 0;
     compStatus[compartment]      = "FREE";
     showStepScreen(title, "DA LAY DO XONG!", feeLine, "Cam on quy khach!");
   } else {
-    showStepScreen(title, "Van con do trong tu", "Quet lai the de lay!", "");
+    bool finalItem = checkHasItem(compartment);
+    lastDoorClosed[compartment] = checkDoorClosed(compartment);
+    lastHasItem[compartment]    = finalItem;
+    sendHardwareEvent("DOOR_CLOSED", sessionId, compartment, true);
+    showStepScreen(title, "LOI: CUA BI DONG!", "Chua lay do ra!", "Quet lai the de mo!");
   }
   delay(2500);
 }
 
-// Xử lý lệnh mở ngăn từ xa trên Web Dashboard (Tuân thủ Bất biến I4: command_id lặp không tạo xung thứ 2)
+// Xử lý lệnh mở ngăn từ xa trên Web Dashboard.
+// TV2-B: kiểm tra hết hạn / quyền / trùng command_id; ACK chỉ gửi sau xung relay.
 void executePendingCommands(JsonArray commands) {
   for (JsonObject cmd : commands) {
-    uint32_t cmdId = cmd["command_id"] | 0;
-    int comp       = cmd["compartment"] | 0;
-    int unlockMs   = cmd["unlock_ms"] | DEFAULT_UNLOCK_MS;
-    if (cmdId <= 0 || (comp != 1 && comp != 2)) continue;
-
-    Serial.printf("[ADMIN COMMAND] Mo thu cong ngan %d (cmd_id=%u)\n", comp, cmdId);
-    if (isDuplicateCommandId(cmdId)) {
-      Serial.printf("[INVARIANT I4] Bo qua xung relay lap cho cmd_id=%u, chi gui lai ACK\n", cmdId);
-      sendCommandAck(cmdId, "DONE");
+    uint32_t cmdId  = cmd["command_id"] | 0;
+    int comp        = cmd["compartment"] | 0;
+    int unlockMs    = cmd["unlock_ms"] | DEFAULT_UNLOCK_MS;
+    int expiresIn   = cmd["expires_in_sec"] | -1;     // -1: Backend cũ không gửi hạn
+    bool authorized = cmd["authorized"] | true;
+    if (cmdId == 0 || (comp != 1 && comp != 2)) {
+      traceCmd(cmdId, comp, "REJECT_INVALID");
       continue;
     }
-    sendCommandAck(cmdId, "DONE");
+    if (!authorized) {
+      traceCmd(cmdId, comp, "REJECT_UNAUTHORIZED", "khong_tao_xung");
+      continue;
+    }
+    if (expiresIn != -1 && expiresIn <= 0) {
+      traceCmd(cmdId, comp, "REJECT_EXPIRED", "khong_tao_xung");
+      continue;
+    }
+
+    if (isDuplicateCommandId(cmdId)) {
+      if (cmdId == g_unknownCmdId) {
+        // Intent đã ghi nhưng không rõ xung có chạy: KHÔNG ACK DONE, KHÔNG mở lại, chờ đối soát
+        traceCmd(cmdId, comp, "RECONCILE_REQUIRED", "khong_ACK_khong_mo_lai");
+      } else {
+        traceCmd(cmdId, comp, "DUP_NO_PULSE", "chi_gui_lai_ACK");
+        sendCommandAck((int)cmdId, "DONE");
+      }
+      continue;
+    }
+
+    traceCmd(cmdId, comp, "CMD_ACCEPTED");
+    g_ackCmdId = cmdId;                       // ACK gửi trong triggerUnlock, sau khi relay ngắt
     runPickupFlow(comp, activeSessionId[comp], 0, 0, unlockMs, DEFAULT_DOOR_TIMEOUT_SEC, cmdId);
+    g_ackCmdId = 0;
     showIdleStatus();
   }
 }
@@ -1281,6 +1534,55 @@ void processCardScan(const char* cardUid) {
 }
 
 // ==============================================================================
+// TV2-A: ĐẦU VÀO GIẢ LẬP QUA SERIAL (ENABLE_SERIAL_MOCK) - thử khi chưa có RC522/Backend
+//   CMD <command_id> <ngan> <unlock_ms> <expires_in_sec> <authorized 0|1>   => như lệnh từ heartbeat
+//   UID <8 ky tu hex>                                                       => như quét thẻ RFID
+//   STATUS                                                                  => in boot_id, tổng xung
+// Lệnh CMD vẫn đi qua đúng executePendingCommands()/triggerUnlock() của thiết bị thật.
+// ==============================================================================
+#if ENABLE_SERIAL_MOCK
+void pollSerialMock() {
+  if (!Serial.available()) return;
+  String line = Serial.readStringUntil('\n');
+  line.trim();
+  if (line.length() == 0) return;
+
+  if (line.startsWith("STATUS")) {
+    Serial.printf("[MOCK] boot_id=%u pulse_total=%u unknown_cmd=%u\n", g_bootId, g_pulseTotal, g_unknownCmdId);
+  } else if (line.startsWith("UID ")) {
+    String uid = line.substring(4);
+    uid.trim();
+    uid.toUpperCase();
+    if (uid.length() == 8) {
+      processCardScan(uid.c_str());
+      showIdleStatus();
+    } else {
+      Serial.println("[MOCK] UID sai dinh dang (can 8 ky tu hex)");
+    }
+  } else if (line.startsWith("CMD ")) {
+    unsigned long id = 0; int comp = 0, ms = 0, exp = -1, auth = 1;
+    int n = sscanf(line.c_str() + 4, "%lu %d %d %d %d", &id, &comp, &ms, &exp, &auth);
+    if (n < 2) {
+      Serial.println("[MOCK] Cu phap: CMD <id> <ngan> <unlock_ms> <expires_in_sec> <authorized 0|1>");
+      return;
+    }
+    if (n < 3) ms = DEFAULT_UNLOCK_MS;
+    StaticJsonDocument<256> doc;
+    JsonArray arr = doc.to<JsonArray>();
+    JsonObject o = arr.createNestedObject();
+    o["command_id"] = (uint32_t)id;
+    o["compartment"] = comp;
+    o["unlock_ms"] = ms;
+    if (n >= 4) o["expires_in_sec"] = exp;
+    if (n >= 5) o["authorized"] = (auth != 0);
+    executePendingCommands(arr);
+  } else {
+    Serial.println("[MOCK] Lenh khong hop le");
+  }
+}
+#endif
+
+// ==============================================================================
 // 9. SETUP & LOOP
 // ==============================================================================
 void setup() {
@@ -1290,6 +1592,7 @@ void setup() {
   Serial.println("   HE THONG TU GUI DO THONG MINH IoT (2 NGAN)     ");
   Serial.println("==================================================");
 
+  bootGuardInit();   // TV2-B: boot_id, bo dem xung ben vung, phat hien lenh UNKNOWN sau reset
   displayInit();
   setupHardware();
 
@@ -1322,6 +1625,9 @@ void setup() {
 }
 
 void loop() {
+#if ENABLE_SERIAL_MOCK
+  pollSerialMock();
+#endif
   if (millis() - lastHeartbeatMillis >= HEARTBEAT_INTERVAL) {
     lastHeartbeatMillis = millis();
     sendHeartbeat();

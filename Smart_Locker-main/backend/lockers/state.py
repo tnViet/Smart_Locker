@@ -64,16 +64,23 @@ def run_time_checks(now):
             if comp.status == "OPEN" or comp.status == "ERROR":
                 set_compartment(comp, "FREE", now)
 
-    # 2. Phien RELEASING qua han (du door_opened_at da ghi hay chua): dong phien hoac dua ve OCCUPIED
+    # 2. Phien RELEASING qua han: neu da lay do ra (has_item=False) thi dong phien ve FREE;
+    # neu van con do thi dua ve OCCUPIED (reset payment_status ve NONE de quet lai hien QR)
     sessions = Session.objects.filter(state="RELEASING").select_related("compartment")
     for session in sessions:
         comp = session.compartment
         start = session.door_opened_at or comp.last_unlock_at or session.created_at
         if start < wait_limit:
-            session.state = "CLOSED"
-            session.closed_at = now
-            session.save()
-            set_compartment(comp, "FREE", now)
+            if not comp.has_item:
+                session.state = "CLOSED"
+                session.closed_at = now
+                session.save()
+                set_compartment(comp, "FREE", now)
+            else:
+                session.state = "OCCUPIED"
+                session.payment_status = "NONE"
+                session.save()
+                set_compartment(comp, "OCCUPIED", now)
 
     # 3. Ngan dang ERROR hoac OPEN bi treo: tu dong phuc hoi theo phien thuc te
     for comp in Compartment.objects.filter(status__in=["ERROR", "OPEN"]):
@@ -149,19 +156,14 @@ def on_door_opened(comp, session, now):
     comp.door_closed = False
 
     if session is not None:
-        if session.state == "CREATED":
+        if session.state == "CREATED" or session.state == "OPEN":
             session.state = "OPEN"
-            session.door_opened_at = now
+            if session.door_opened_at is None:
+                session.door_opened_at = now
             session.save()
         elif session.state == "RELEASING":
             session.door_opened_at = now
             session.save()
-
-    if comp.status == "FREE" or comp.status == "OCCUPIED":
-        # Tren mo hinh prototype, cam bien tu MC-38 co the ho hoac rung khi chua gan co dinh nam cham.
-        # Chi cap nhat trang thai door_closed, KHONG chuyen ngan sang ERROR de nguoi dung luon quet the lay do duoc!
-        comp.save()
-        return
 
     comp.save()
 
@@ -170,14 +172,7 @@ def on_door_closed(comp, session, has_item, now):
     comp.door_closed = True
     comp.has_item = has_item
 
-    if comp.status == "OPEN":
-        if session is None:
-            if has_item:
-                compartment_error(comp, now)
-            else:
-                set_compartment(comp, "FREE", now)
-            return
-
+    if session is not None:
         if session.state == "OPEN" or session.state == "CREATED":
             # Q15: phien CREATED xu ly nhu phien OPEN
             if has_item:
@@ -206,27 +201,11 @@ def on_door_closed(comp, session, has_item, now):
                 set_compartment(comp, "FREE", now)
             return
 
-        comp.save()
-        return
-
-    if comp.status == "ERROR":
-        if session is not None and session.state == "RELEASING":
-            if has_item:
-                session.state = "OCCUPIED"
-                session.payment_status = "NONE"
-                session.save()
-                set_compartment(comp, "OCCUPIED", now)
-            else:
-                session.state = "CLOSED"
-                session.closed_at = now
-                session.save()
-                set_compartment(comp, "FREE", now)
-            return
-        elif session is None and not has_item:
+    if comp.status == "OPEN" or comp.status == "ERROR":
+        if session is None:
             set_compartment(comp, "FREE", now)
             return
 
-    # Ngan FREE, OCCUPIED, ERROR: khong doi trang thai ngan
     comp.save()
 
 
